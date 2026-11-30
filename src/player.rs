@@ -96,6 +96,59 @@ impl std::fmt::Debug for LiveSound {
     }
 }
 
+/// How a live source's pictures are coded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCodec {
+    /// H.264's access units in Annex B.
+    H264,
+    /// Whole JPEG pictures.
+    Mjpeg,
+}
+
+impl LiveCodec {
+    fn id(self) -> ffmpeg::codec::Id {
+        match self {
+            LiveCodec::H264 => ffmpeg::codec::Id::H264,
+            LiveCodec::Mjpeg => ffmpeg::codec::Id::MJPEG,
+        }
+    }
+}
+
+/// A live source's picture as it came, coded.
+#[derive(Debug, Clone)]
+pub struct LivePicture {
+    pub codec: LiveCodec,
+    pub data: Vec<u8>,
+    /// It needs no picture before it to decode.
+    pub key: bool,
+    /// When it is due; none to show it as it comes.
+    pub at: Option<Instant>,
+}
+
+/// Waits up to the time given for a live source's next picture.
+pub type LivePictures = Box<dyn FnMut(Duration) -> Option<LivePicture> + Send>;
+
+/// Where a live source's pictures come from, as a network video stream
+/// plaa watches: taken by the player that opens it, once.
+#[derive(Clone)]
+pub struct LiveVideo(Arc<Mutex<Option<LivePictures>>>);
+
+impl LiveVideo {
+    pub fn new(pictures: LivePictures) -> Self {
+        Self(Arc::new(Mutex::new(Some(pictures))))
+    }
+
+    fn take(&self) -> Option<LivePictures> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl std::fmt::Debug for LiveVideo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LiveVideo")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Decode video on the graphics card where it can.
@@ -121,6 +174,8 @@ pub struct Options {
     pub page: Option<Arc<Page>>,
     /// A live source's sound.
     pub live: Option<LiveSound>,
+    /// A live source's pictures.
+    pub live_video: Option<LiveVideo>,
 }
 
 /// Which of a source's versions to play, as an HLS stream's qualities.
@@ -151,6 +206,7 @@ impl Default for Options {
             web: true,
             page: None,
             live: None,
+            live_video: None,
         }
     }
 }
@@ -283,6 +339,9 @@ pub(crate) struct State {
     pub subtitles: Option<usize>,
     /// How long the edit playing lasts, if the file is edited.
     pub edited: Option<Duration>,
+    /// The source is live: its pictures show at their own times, and the
+    /// clock never waits for them.
+    pub live: bool,
 }
 
 impl Shared {
@@ -677,14 +736,15 @@ impl Player {
             (shown, first, video.is_empty() && !video.finished)
         };
         self.shared.video_room.notify_all();
-        let (has_audio, read_all) = {
+        let (has_audio, read_all, live) = {
             let state = self.shared.state();
-            (state.has_audio, state.read_all)
+            (state.has_audio, state.read_all, state.live)
         };
         // Without sound, the clock starts from the first picture after a
         // seek, so it does not run ahead while that is decoded.
         if first_of_seek
             && !has_audio
+            && !live
             && let Some(shown) = &shown
         {
             self.shared.clock.anchor(shown.position, Instant::now());
@@ -695,7 +755,7 @@ impl Player {
         let starved = self
             .buffered()
             .is_none_or(|read| read.as_secs_f64() < now + STARVED);
-        if !has_audio && ran_dry && !read_all && starved && self.shared.clock.running() {
+        if !has_audio && !live && ran_dry && !read_all && starved && self.shared.clock.running() {
             self.shared.clock.wait();
         }
         shown
@@ -996,12 +1056,15 @@ const LIVE_CHUNK: Duration = Duration::from_millis(10);
 fn read_live(
     source: &Source,
     options: Options,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     commands: &Receiver<Command>,
     events: &dyn Fn(Event),
 ) {
     let Some(live) = options.live.clone() else {
-        events(Event::Failed("nothing sends this sound".to_owned()));
+        match options.live_video.clone() {
+            Some(video) => read_live_video(source, &options, &video, shared, commands, events),
+            None => events(Event::Failed("nothing sends this sound".to_owned())),
+        }
         return;
     };
     let open = |device: Option<&str>| {
@@ -1071,6 +1134,138 @@ fn read_live(
         }
         shared.clock.end_wait();
     }
+}
+
+/// How long the reader waits for a live source's next picture before it
+/// looks whether to stop.
+const LIVE_WAIT: Duration = Duration::from_millis(50);
+
+/// Shows a live source's pictures, with no sound, each when it is due on
+/// the clock, which runs from when the source opened: one late shows as
+/// soon as it is decoded. It has no duration and cannot seek; paused, it
+/// lets the pictures go, and plays on from the next key picture.
+fn read_live_video(
+    source: &Source,
+    options: &Options,
+    video: &LiveVideo,
+    shared: &Arc<Shared>,
+    commands: &Receiver<Command>,
+    events: &dyn Fn(Event),
+) {
+    let Some(mut pictures) = video.take() else {
+        events(Event::Failed("nothing sends this video".to_owned()));
+        return;
+    };
+    let opened = Instant::now();
+    {
+        let mut state = shared.state();
+        state.live = true;
+        state.has_audio = false;
+    }
+    shared.clock.anchor(0.0, opened);
+    shared.clock.set_paused(options.paused);
+    let mut decoder: Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)> = None;
+    let mut announced = None;
+    let mut need_key = true;
+    let stop = |decoder: &mut Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)>| {
+        if let Some((_, queue, thread)) = decoder.take() {
+            queue.close();
+            let _ = thread.join();
+        }
+    };
+    while !shared.stopping() {
+        // Nothing asked of the player changes what a live picture shows.
+        for _ in commands.try_iter() {}
+        let Some(picture) = pictures(LIVE_WAIT) else {
+            continue;
+        };
+        if shared.clock.paused() {
+            need_key = true;
+            continue;
+        }
+        if need_key && !picture.key {
+            continue;
+        }
+        need_key = false;
+        // The window fits the first picture, and again a stream that
+        // changed its coding.
+        if announced != Some(picture.codec) {
+            let Some((width, height)) =
+                decode::live_picture_size(picture.codec.id(), &picture.data)
+            else {
+                need_key = true;
+                continue;
+            };
+            let codec = ffmpeg::decoder::find(picture.codec.id());
+            let info = Arc::new(MediaInfo {
+                format: source.name(),
+                video: vec![crate::info::VideoTrack {
+                    track: crate::info::Track {
+                        codec: codec
+                            .map(|codec| codec.name().to_owned())
+                            .unwrap_or_default(),
+                        codec_name: codec
+                            .map(|codec| codec.description().to_owned())
+                            .unwrap_or_default(),
+                        default: true,
+                        ..crate::info::Track::default()
+                    },
+                    width,
+                    height,
+                    aspect: f64::from(width) / f64::from(height.max(1)),
+                    ..crate::info::VideoTrack::default()
+                }],
+                ..MediaInfo::default()
+            });
+            {
+                let mut state = shared.state();
+                state.info = Some(info.clone());
+                state.has_video = true;
+                state.video = Some(0);
+            }
+            stop(&mut decoder);
+            match decode::spawn_live_video(picture.codec.id(), options.hardware, shared.clone()) {
+                Ok(((queue, thread), device)) => {
+                    decoder = Some((picture.codec, queue, thread));
+                    events(Event::Decoding(device));
+                }
+                Err(error) => {
+                    events(Event::Failed(format!("cannot decode the video: {error}")));
+                    return;
+                }
+            }
+            if announced.is_none() {
+                events(Event::Opened { info, cover: None });
+            }
+            announced = Some(picture.codec);
+        }
+        let Some((_, queue, _)) = &decoder else {
+            continue;
+        };
+        // The clock keeps to the time since the source opened, as a pause
+        // or another speed moved it.
+        let now = Instant::now();
+        let real = now.saturating_duration_since(opened).as_secs_f64();
+        if (shared.clock.at(now) - real).abs() > 0.05 {
+            shared.clock.anchor(real, now);
+        }
+        let position = picture
+            .at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(opened)
+            .as_secs_f64();
+        let time = (position * 1e6) as i64;
+        let mut packet = ffmpeg::Packet::copy(&picture.data);
+        packet.set_pts(Some(time));
+        packet.set_dts(Some(time));
+        if picture.key {
+            packet.set_flags(ffmpeg::packet::Flags::KEY);
+        }
+        shared.buffered.store(position.to_bits(), Ordering::Relaxed);
+        let serial = shared.serial.load(Ordering::Relaxed);
+        queue.put(Item::Packet(serial, Span::WHOLE, packet));
+    }
+    stop(&mut decoder);
 }
 
 fn read(

@@ -217,6 +217,88 @@ pub(crate) fn spawn_video(
     Ok(((queue, thread), device))
 }
 
+/// The time base of a live source's picture packets: microseconds from
+/// when it opened.
+pub(crate) const LIVE_TIME_BASE: ffmpeg::Rational = ffmpeg::Rational(1, 1_000_000);
+
+/// A decoder of `codec` for pictures that come as they are made, on a
+/// graphics card when `hardware` and one opens, and the card's API. It
+/// holds no picture back: slices decode in parallel, not frames, which
+/// would delay each by as many frames as threads run.
+pub(crate) fn live_decoder(
+    codec: ffmpeg::codec::Id,
+    hardware: bool,
+) -> Result<(ffmpeg::decoder::Video, Option<&'static str>), ffmpeg::Error> {
+    let found = ffmpeg::decoder::find(codec).ok_or(ffmpeg::Error::DecoderNotFound)?;
+    let open = |hardware: bool| {
+        let mut context = ffmpeg::codec::Context::new_with_codec(found);
+        context.set_threading(ffmpeg::codec::threading::Config::kind(
+            ffmpeg::codec::threading::Type::Slice,
+        ));
+        context.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
+        let mut decoder = context.decoder();
+        decoder.set_packet_time_base(LIVE_TIME_BASE);
+        let device = if hardware {
+            ffi::attach_hardware(&mut decoder.0)
+        } else {
+            None
+        };
+        decoder.video().map(|decoder| (decoder, device))
+    };
+    match open(hardware) {
+        Ok(opened) => Ok(opened),
+        // A card that will not open it: decode on the processor.
+        Err(_) if hardware => open(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Starts decoding a live source's pictures of `codec`, which come as
+/// packets timed in [`LIVE_TIME_BASE`]. Returns its packet queue, its
+/// thread, and the graphics card API it decodes on, if any.
+pub(crate) fn spawn_live_video(
+    codec: ffmpeg::codec::Id,
+    hardware: bool,
+    shared: Arc<Shared>,
+) -> Result<(Started, Option<&'static str>), ffmpeg::Error> {
+    let (decoder, device) = live_decoder(codec, hardware)?;
+    let queue = Arc::new(PacketQueue::default());
+    let mut worker = VideoDecoder {
+        decoder,
+        time_base: LIVE_TIME_BASE,
+        start: 0.0,
+        frame_duration: 1.0 / 30.0,
+        quarter_turns: 0,
+        last_position: None,
+        serial: shared.serial.load(Ordering::Relaxed),
+        shared,
+        queue: queue.clone(),
+        span: Span::WHOLE,
+        needs_flush: false,
+        downloads: ffi::Downloads::default(),
+        black: (2, 2),
+        filter: crate::filter::PictureFilter::default(),
+        chain: Chain::default(),
+    };
+    let thread = std::thread::Builder::new()
+        .name("plaa-video".into())
+        .spawn(move || worker.run())
+        .map_err(|_| ffmpeg::Error::External)?;
+    Ok(((queue, thread), device))
+}
+
+/// The size of the picture `data` codes, decoding it on the processor:
+/// a live source's, before its window fits it.
+pub(crate) fn live_picture_size(codec: ffmpeg::codec::Id, data: &[u8]) -> Option<(u32, u32)> {
+    let (mut decoder, _) = live_decoder(codec, false).ok()?;
+    let packet = ffmpeg::Packet::copy(data);
+    decoder.send_packet(&packet).ok()?;
+    let _ = decoder.send_eof();
+    let mut frame = ffmpeg::frame::Video::empty();
+    decoder.receive_frame(&mut frame).ok()?;
+    (frame.width() > 0 && frame.height() > 0).then(|| (frame.width(), frame.height()))
+}
+
 /// The picture decoder for stream `index`, on a graphics card when
 /// `hardware` and one opens: the decoder, the time base of its packets,
 /// and the card's API.
