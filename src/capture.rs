@@ -923,6 +923,8 @@ fn write(
     Ok(())
 }
 
+pub(crate) use camera_capture::device_input;
+
 /// A camera's pictures, as FFmpeg's device input reads and decodes them.
 mod camera_capture {
     use std::sync::atomic::{AtomicBool, Ordering};

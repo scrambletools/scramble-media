@@ -6,6 +6,7 @@ mod ass;
 pub mod audio;
 pub mod capture;
 pub mod clock;
+pub mod coded;
 mod decode;
 pub mod edit;
 pub mod export;
