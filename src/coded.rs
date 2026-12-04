@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
 
-use crate::capture::{Camera, device_input};
+use crate::capture::{Camera, Capture, device_input};
 
 /// How long the camera may take to open.
 const OPENING: Duration = Duration::from_secs(10);
@@ -139,6 +139,200 @@ impl Drop for CodedCamera {
         if let Some(thread) = self.thread.take()
             && thread.is_finished()
         {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The H.264 encoders tried for a camera that codes no pictures that can
+/// go out as they are, the quickest first: the Mac's own, then x264.
+const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
+    &["h264_videotoolbox", "libx264"]
+} else {
+    &["libx264"]
+};
+
+/// H.264 coded with little delay, in Annex B: no B pictures, a key
+/// picture each second with its parameter sets before it, and pictures
+/// scaled to one size as they come.
+pub(crate) struct LowDelay {
+    encoder: ffmpeg::encoder::Video,
+    size: (u32, u32),
+    scaler: Option<(
+        (u32, u32, ffmpeg::format::Pixel),
+        ffmpeg::software::scaling::Context,
+    )>,
+    scaled: ffmpeg::frame::Video,
+    packet: ffmpeg::Packet,
+    count: i64,
+}
+
+impl LowDelay {
+    /// Opens the first encoder that opens, for pictures `size` big at
+    /// `rate` a second and `bits` a second.
+    pub(crate) fn open(size: (u32, u32), rate: u32, bits: usize) -> Result<Self, String> {
+        crate::init();
+        let rate = i32::try_from(rate.max(1)).unwrap_or(30);
+        let mut last = "this FFmpeg has no H.264 encoder".to_owned();
+        for name in LOW_DELAY_ENCODERS {
+            let Some(codec) = ffmpeg::encoder::find_by_name(name) else {
+                continue;
+            };
+            let mut encoder = ffmpeg::codec::Context::new_with_codec(codec)
+                .encoder()
+                .video()
+                .map_err(|error| error.to_string())?;
+            encoder.set_width(size.0);
+            encoder.set_height(size.1);
+            encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+            encoder.set_time_base(ffmpeg::Rational::new(1, rate));
+            encoder.set_frame_rate(Some(ffmpeg::Rational::new(rate, 1)));
+            encoder.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
+            encoder.set_bit_rate(bits);
+            encoder.set_max_bit_rate(bits);
+            encoder.set_max_b_frames(0);
+            encoder.set_gop(rate.unsigned_abs());
+            let mut options = ffmpeg::Dictionary::new();
+            if *name == "libx264" {
+                options.set("preset", "veryfast");
+                options.set("tune", "zerolatency");
+                options.set("x264-params", "repeat-headers=1:annexb=1:scenecut=0");
+            } else {
+                options.set("realtime", "1");
+            }
+            match encoder.open_as_with(codec, options) {
+                Ok(encoder) => {
+                    return Ok(Self {
+                        encoder,
+                        size,
+                        scaler: None,
+                        scaled: ffmpeg::frame::Video::empty(),
+                        packet: ffmpeg::Packet::empty(),
+                        count: 0,
+                    });
+                }
+                Err(error) => last = format!("{name}: {error}"),
+            }
+        }
+        Err(last)
+    }
+
+    /// Codes `frame`, giving the access units it made, each with whether
+    /// it holds a key picture.
+    pub(crate) fn code(&mut self, frame: &ffmpeg::frame::Video) -> Vec<(Vec<u8>, bool)> {
+        let shape = (frame.width(), frame.height(), frame.format());
+        if self
+            .scaler
+            .as_ref()
+            .is_none_or(|(built, _)| *built != shape)
+        {
+            let Ok(scaler) = ffmpeg::software::scaling::Context::get(
+                shape.2,
+                shape.0,
+                shape.1,
+                ffmpeg::format::Pixel::YUV420P,
+                self.size.0,
+                self.size.1,
+                ffmpeg::software::scaling::Flags::BILINEAR,
+            ) else {
+                return Vec::new();
+            };
+            self.scaler = Some((shape, scaler));
+            self.scaled = ffmpeg::frame::Video::empty();
+        }
+        let Some((_, scaler)) = &mut self.scaler else {
+            return Vec::new();
+        };
+        if scaler.run(frame, &mut self.scaled).is_err() {
+            return Vec::new();
+        }
+        self.scaled.set_pts(Some(self.count));
+        self.count += 1;
+        if self.encoder.send_frame(&self.scaled).is_err() {
+            return Vec::new();
+        }
+        let mut units = Vec::new();
+        while self.encoder.receive_packet(&mut self.packet).is_ok() {
+            if let Some(data) = self.packet.data() {
+                units.push((data.to_vec(), self.packet.is_key()));
+            }
+        }
+        units
+    }
+}
+
+/// A camera whose pictures plaa codes as H.264 itself, with little delay,
+/// for one that codes none that can go out as they are.
+pub struct EncodedCamera {
+    capture: Capture,
+    frames: Arc<crate::capture::Frames>,
+    quit: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EncodedCamera {
+    /// Opens `camera`, handing `picture` each H.264 access unit in Annex
+    /// B of its pictures scaled to `size`, at most `rate` a second at
+    /// about `bits` a second, with when the picture was taken.
+    pub fn open(
+        camera: &Camera,
+        size: (u32, u32),
+        rate: u32,
+        bits: usize,
+        mut picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+    ) -> Result<Self, String> {
+        let capture = Capture::camera(camera)?;
+        let frames = capture.frames();
+        frames.start(Some(Duration::from_secs(1) / rate.max(1)));
+        let quit = Arc::new(AtomicBool::new(false));
+        let (ready, readied) = mpsc::channel();
+        let thread = {
+            let (frames, quit) = (frames.clone(), quit.clone());
+            std::thread::Builder::new()
+                .name("plaa-camera-coding".into())
+                .spawn(move || {
+                    let mut coder = match LowDelay::open(size, rate, bits) {
+                        Ok(coder) => {
+                            let _ = ready.send(Ok(()));
+                            coder
+                        }
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return;
+                        }
+                    };
+                    while !quit.load(Ordering::Relaxed) {
+                        for (at, frame) in frames.take(Duration::from_millis(100)) {
+                            for (unit, _) in coder.code(&frame) {
+                                picture(unit, at);
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?
+        };
+        readied
+            .recv_timeout(OPENING)
+            .map_err(|_| "the encoder did not open".to_owned())??;
+        Ok(Self {
+            capture,
+            frames,
+            quit,
+            thread: Some(thread),
+        })
+    }
+
+    /// Why the camera stopped sending pictures, once it has.
+    pub fn ended_because(&self) -> Option<String> {
+        self.capture.ended_because()
+    }
+}
+
+impl Drop for EncodedCamera {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.frames.end();
+        if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
@@ -328,5 +522,58 @@ mod v4l2 {
             assert_eq!(size(ENUM_FRAMESIZES), size_of::<FrameSize>());
             assert_eq!(size(ENUM_FRAMEINTERVALS), size_of::<FrameInterval>());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grey picture `width` by `height`, its brightness `level`.
+    fn grey(width: u32, height: u32, level: u8) -> ffmpeg::frame::Video {
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
+        for plane in 0..3 {
+            let value = if plane == 0 { level } else { 128 };
+            frame.data_mut(plane).fill(value);
+        }
+        frame
+    }
+
+    #[test]
+    fn a_camera_coded_here_starts_with_a_key_and_its_parameter_sets() {
+        crate::init();
+        let mut coder = match LowDelay::open((320, 240), 30, 1_000_000) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no H.264 encoder here to test with: {error}");
+                return;
+            }
+        };
+        // Pictures before and after a second, a key picture each second.
+        let units: Vec<(Vec<u8>, bool)> = (0..45)
+            .flat_map(|count| coder.code(&grey(640, 480, (count * 5) as u8)))
+            .collect();
+        // No B pictures: each picture comes out as it goes in.
+        assert!(units.len() >= 40, "{} units", units.len());
+        let (first, key) = &units[0];
+        assert!(key);
+        assert!(first.starts_with(&[0, 0, 0, 1]) || first.starts_with(&[0, 0, 1]));
+        let nal_types = |unit: &[u8]| -> Vec<u8> {
+            unit.windows(4)
+                .filter(|window| window[..3] == [0, 0, 1])
+                .map(|window| window[3] & 0x1f)
+                .collect()
+        };
+        assert!(
+            nal_types(first).contains(&7),
+            "SPS before the first picture"
+        );
+        // The next key picture, about a second on, has them again.
+        let again = units
+            .iter()
+            .skip(1)
+            .find(|(_, key)| *key)
+            .expect("a second key picture");
+        assert!(nal_types(&again.0).contains(&7));
     }
 }

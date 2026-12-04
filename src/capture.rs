@@ -180,7 +180,7 @@ impl Frames {
 
     /// Starts taking every picture, the last one kept first.
     /// Keeping them to at most one each `every`, when given.
-    fn start(&self, every: Option<Duration>) {
+    pub(crate) fn start(&self, every: Option<Duration>) {
         self.dropped.store(0, Ordering::Relaxed);
         let mut waiting = self.waiting();
         waiting.pace = every.map(|every| Pace {
@@ -192,13 +192,13 @@ impl Frames {
         waiting.queue = Some(latest.into_iter().collect());
     }
 
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         self.waiting().queue = None;
         self.arrived.notify_all();
     }
 
     /// The pictures waiting, waiting up to `wait` for one.
-    fn take(&self, wait: Duration) -> Vec<Taken> {
+    pub(crate) fn take(&self, wait: Duration) -> Vec<Taken> {
         let mut waiting = self.waiting();
         if waiting.queue.as_ref().is_some_and(VecDeque::is_empty) && !wait.is_zero() {
             waiting = self
@@ -406,6 +406,11 @@ impl Capture {
             capture: None,
             camera: None,
         }
+    }
+
+    /// The pictures it hands over, for another part of plaa-media to take.
+    pub(crate) fn frames(&self) -> Arc<Frames> {
+        self.frames.clone()
     }
 
     /// A camera's latest picture, made small, once one has come.
