@@ -251,6 +251,12 @@ impl LowDelay {
         if self.encoder.send_frame(&self.scaled).is_err() {
             return Vec::new();
         }
+        self.units()
+    }
+
+    /// The access units the encoder has ready, each with whether it holds
+    /// a key picture.
+    fn units(&mut self) -> Vec<(Vec<u8>, bool)> {
         let mut units = Vec::new();
         while self.encoder.receive_packet(&mut self.packet).is_ok() {
             if let Some(data) = self.packet.data() {
@@ -258,6 +264,17 @@ impl LowDelay {
             }
         }
         units
+    }
+
+    /// Ends the coding, giving the access units the encoder still held:
+    /// the Mac's VideoToolbox gives each picture back a few pictures
+    /// late, x264 at once.
+    #[cfg(test)]
+    fn finish(&mut self) -> Vec<(Vec<u8>, bool)> {
+        if self.encoder.send_eof().is_err() {
+            return Vec::new();
+        }
+        self.units()
     }
 }
 
@@ -550,11 +567,12 @@ mod tests {
             }
         };
         // Pictures before and after a second, a key picture each second.
-        let units: Vec<(Vec<u8>, bool)> = (0..45)
+        let mut units: Vec<(Vec<u8>, bool)> = (0..45)
             .flat_map(|count| coder.code(&grey(640, 480, (count * 5) as u8)))
             .collect();
-        // No B pictures: each picture comes out as it goes in.
-        assert!(units.len() >= 40, "{} units", units.len());
+        units.extend(coder.finish());
+        // Each picture comes out, one access unit each.
+        assert_eq!(units.len(), 45);
         let (first, key) = &units[0];
         assert!(key);
         assert!(first.starts_with(&[0, 0, 0, 1]) || first.starts_with(&[0, 0, 1]));
