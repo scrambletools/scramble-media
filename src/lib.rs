@@ -24,6 +24,7 @@ pub mod pulse_cookie;
 mod queue;
 pub mod read;
 pub mod record;
+pub mod ring;
 pub mod spectrum;
 pub mod subtitle;
 pub mod thumbnails;
