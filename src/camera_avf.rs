@@ -100,14 +100,38 @@ define_class!(
             sample: &CMSampleBuffer,
             _connection: &AVCaptureConnection,
         ) {
-            let at = Instant::now();
+            // When the camera took it, as AVFoundation stamped it, else
+            // now.
             // SAFETY: the sample buffer is the callback's, valid for it.
+            let stamp = unsafe { sample.presentation_time_stamp() };
+            let at = crate::taken::taken_ago(host_ago(stamp), Instant::now());
+            // SAFETY: as above.
             if let Some(pixels) = unsafe { sample.image_buffer() } {
                 (self.ivars().take)(&pixels, at);
             }
         }
     }
 );
+
+/// How long before now a sample AVFoundation stamped `time` was taken:
+/// its stamps are the host clock's, which CLOCK_UPTIME_RAW reads in
+/// nanoseconds. None for a stamp of no timescale or in the future.
+fn host_ago(time: CMTime) -> Option<Duration> {
+    if time.timescale <= 0 {
+        return None;
+    }
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a timespec for the call to write.
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) } != 0 {
+        return None;
+    }
+    let now = i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec);
+    let stamp = i128::from(time.value) * 1_000_000_000 / i128::from(time.timescale);
+    u64::try_from(now - stamp).ok().map(Duration::from_nanos)
+}
 
 impl Taker {
     fn new(take: Take) -> Retained<Self> {

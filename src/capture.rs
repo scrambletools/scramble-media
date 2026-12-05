@@ -1129,6 +1129,10 @@ mod camera_capture {
         let mut decoded = ffmpeg::frame::Video::empty();
         let mut previewer: Option<((u32, u32, Pixel), scaling::Context)> = None;
         let mut count = 0;
+        let time_base = input
+            .stream(index)
+            .map_or(ffmpeg::Rational(0, 1), |stream| stream.time_base());
+        let mut stamps = crate::taken::Stamps::new("the camera");
         loop {
             if quit.load(Ordering::Relaxed) {
                 return;
@@ -1150,7 +1154,8 @@ mod camera_capture {
                 continue;
             }
             while decoder.receive_frame(&mut decoded).is_ok() {
-                let at = Instant::now();
+                // When the camera took it, as it stamped it, else now.
+                let at = stamps.taken(decoded.timestamp(), time_base);
                 let shape = (decoded.width(), decoded.height(), decoded.format());
                 *shared.size.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some((shape.0, shape.1));

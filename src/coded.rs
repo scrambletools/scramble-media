@@ -64,7 +64,8 @@ pub struct CodedCamera {
 
 impl CodedCamera {
     /// Opens `camera` in `mode`, handing each picture to `picture` with
-    /// when it was read: an H.264 access unit in Annex B, or a whole JPEG.
+    /// when it was taken, as the camera stamped it, else read: an H.264
+    /// access unit in Annex B, or a whole JPEG.
     pub fn open(
         camera: &Camera,
         mode: Mode,
@@ -81,6 +82,7 @@ impl CodedCamera {
                 .spawn(move || match open(&camera, mode) {
                     Ok((mut input, index)) => {
                         let _ = ready.send(Ok(()));
+                        let mut stamps = crate::taken::Stamps::new(&camera.name);
                         for (stream, packet) in input.packets() {
                             if quit.load(Ordering::Relaxed) {
                                 return;
@@ -89,7 +91,8 @@ impl CodedCamera {
                                 continue;
                             }
                             if let Some(data) = packet.data() {
-                                picture(data.to_vec(), Instant::now());
+                                let taken = stamps.taken(packet.pts(), stream.time_base());
+                                picture(data.to_vec(), taken);
                             }
                         }
                         if !quit.load(Ordering::Relaxed) {

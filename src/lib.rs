@@ -27,6 +27,7 @@ pub mod record;
 pub mod ring;
 pub mod spectrum;
 pub mod subtitle;
+mod taken;
 pub mod thumbnails;
 pub mod waveform;
 pub mod web;
