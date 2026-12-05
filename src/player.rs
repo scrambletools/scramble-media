@@ -729,11 +729,14 @@ impl Player {
     /// The picture to draw now. Called on every frame the interface draws.
     pub fn picture(&self) -> Option<Arc<VideoFrame>> {
         let now = self.shared.clock.now();
+        let running = self.shared.clock.running();
         let (shown, first_of_seek, ran_dry) = {
             let mut video = self.shared.video();
             let first = video.has_new();
             let shown = video.take_due(now);
-            (shown, first, video.is_empty() && !video.finished)
+            let ran_dry = video.is_empty() && !video.finished;
+            video.note_dry(ran_dry && running && !first);
+            (shown, first, ran_dry)
         };
         self.shared.video_room.notify_all();
         let (has_audio, read_all, live) = {
@@ -823,6 +826,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        log_played(&self.shared, &self.source.name(), "until closed");
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.video_room.notify_all();
         if let Some(output) = self.shared.audio_output() {
@@ -834,6 +838,24 @@ impl Drop for Player {
             let _ = reader.join();
         }
     }
+}
+
+/// Logs how the pictures played, `how` far: those shown, those passed over
+/// as they came too late, the times the decoder ran dry while playing, and
+/// the time since the first showed.
+fn log_played(shared: &Shared, name: &str, how: &str) {
+    let video = shared.video();
+    if video.shown_count == 0 {
+        return;
+    }
+    let took = video
+        .first_shown
+        .map_or(0.0, |first| first.elapsed().as_secs_f64());
+    eprintln!(
+        "plaa: played {name} {how}: {} pictures shown, {} passed over late, \
+         ran dry {} times, in {took:.1} s",
+        video.shown_count, video.passed_over, video.ran_dry
+    );
 }
 
 /// How far ahead a source reads before playing on after a wait, in
@@ -1712,6 +1734,7 @@ fn read(
         if idle {
             if read_all && !announced_end && check_ended(&shared) {
                 announced_end = true;
+                log_played(&shared, &source.name(), "to the end");
                 events(Event::Ended);
             }
             continue;

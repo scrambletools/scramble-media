@@ -20,6 +20,13 @@ use crate::player::{Quality, Shared};
 use crate::queue::{Closed, Item, PacketQueue};
 use crate::subtitle::{self, Cue, PictureCue, SubtitlePicture};
 
+/// A Mac's pictures decoded by VideoToolbox itself, several at once.
+#[cfg(target_os = "macos")]
+#[path = "decode_vt.rs"]
+mod decode_vt;
+#[cfg(target_os = "macos")]
+pub(crate) use decode_vt::{Surface, surface_of};
+
 /// A still picture as RGBA, such as cover art.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -120,7 +127,7 @@ pub(crate) type Started = (Arc<PacketQueue>, JoinHandle<()>);
 /// place of its own, for an edit that mixes files.
 pub(crate) enum Setup {
     Picture {
-        decoder: ffmpeg::decoder::Video,
+        decoder: PictureDecoder,
         time_base: ffmpeg::Rational,
         start: f64,
         frame_duration: f64,
@@ -154,7 +161,7 @@ pub(crate) fn picture_setup(
 ) -> Result<Setup, ffmpeg::Error> {
     let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
     let quarter_turns = ffi::quarter_turns(&stream);
-    let (decoder, time_base, _) = video_decoder(input, index, hardware)?;
+    let (decoder, time_base, _) = picture_decoder(input, index, hardware)?;
     Ok(Setup::Picture {
         decoder,
         time_base,
@@ -190,7 +197,7 @@ pub(crate) fn spawn_video(
     let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
     let quarter_turns = ffi::quarter_turns(&stream);
     let frame_rate = frame_rate(input, index);
-    let (decoder, time_base, device) = video_decoder(input, index, hardware)?;
+    let (decoder, time_base, device) = picture_decoder(input, index, hardware)?;
     let size = (decoder.width(), decoder.height());
     let queue = Arc::new(PacketQueue::default());
     let mut worker = VideoDecoder {
@@ -264,7 +271,7 @@ pub(crate) fn spawn_live_video(
     let (decoder, device) = live_decoder(codec, hardware)?;
     let queue = Arc::new(PacketQueue::default());
     let mut worker = VideoDecoder {
-        decoder,
+        decoder: PictureDecoder::Ffmpeg(decoder),
         time_base: LIVE_TIME_BASE,
         start: 0.0,
         frame_duration: 1.0 / 30.0,
@@ -297,6 +304,88 @@ pub(crate) fn live_picture_size(codec: ffmpeg::codec::Id, data: &[u8]) -> Option
     let mut frame = ffmpeg::frame::Video::empty();
     decoder.receive_frame(&mut frame).ok()?;
     (frame.width() > 0 && frame.height() > 0).then(|| (frame.width(), frame.height()))
+}
+
+/// A playing stream's picture decoder: FFmpeg's, or on a Mac VideoToolbox
+/// itself, which decodes several pictures at once.
+pub(crate) enum PictureDecoder {
+    Ffmpeg(ffmpeg::decoder::Video),
+    #[cfg(target_os = "macos")]
+    Mac(decode_vt::VtDecoder),
+}
+
+impl PictureDecoder {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.width(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.height(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.height(),
+        }
+    }
+
+    fn send_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.send_packet(packet),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.send_packet(packet),
+        }
+    }
+
+    fn send_eof(&mut self) -> Result<(), ffmpeg::Error> {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.send_eof(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.send_eof(),
+        }
+    }
+
+    fn receive_frame(&mut self, frame: &mut ffmpeg::frame::Video) -> Result<(), ffmpeg::Error> {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.receive_frame(frame),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.receive_frame(frame),
+        }
+    }
+
+    fn flush(&mut self) {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.flush(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => decoder.flush(),
+        }
+    }
+}
+
+/// The picture decoder for playing stream `index`: on a Mac with
+/// `hardware`, VideoToolbox itself where it takes the stream, else as
+/// `video_decoder` opens it.
+pub(crate) fn picture_decoder(
+    input: &ffmpeg::format::context::Input,
+    index: usize,
+    hardware: bool,
+) -> Result<(PictureDecoder, ffmpeg::Rational, Option<&'static str>), ffmpeg::Error> {
+    #[cfg(target_os = "macos")]
+    if hardware {
+        let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
+        let time_base = stream.time_base();
+        if let Some(decoder) = decode_vt::VtDecoder::open(&stream.parameters(), time_base) {
+            return Ok((
+                PictureDecoder::Mac(decoder),
+                time_base,
+                Some("videotoolbox"),
+            ));
+        }
+    }
+    let (decoder, time_base, device) = video_decoder(input, index, hardware)?;
+    Ok((PictureDecoder::Ffmpeg(decoder), time_base, device))
 }
 
 /// The picture decoder for stream `index`, on a graphics card when
@@ -343,7 +432,7 @@ pub(crate) fn video_decoder(
 }
 
 struct VideoDecoder {
-    decoder: ffmpeg::decoder::Video,
+    decoder: PictureDecoder,
     time_base: ffmpeg::Rational,
     start: f64,
     frame_duration: f64,

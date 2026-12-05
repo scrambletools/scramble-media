@@ -76,6 +76,10 @@ pub struct VideoFrame {
     pub layout: Layout,
     pub colors: Colors,
     frame: ffmpeg::frame::Video,
+    /// On a Mac, the decoder's own pixel buffer the planes are, for the
+    /// interface to hand to Metal as it is.
+    #[cfg(target_os = "macos")]
+    surface: Option<crate::decode::Surface>,
 }
 
 impl std::fmt::Debug for VideoFrame {
@@ -195,8 +199,19 @@ impl VideoFrame {
             quarter_turns,
             layout,
             colors,
+            #[cfg(target_os = "macos")]
+            surface: crate::decode::surface_of(&frame),
             frame,
         })
+    }
+
+    /// On a Mac, the CVPixelBufferRef the planes are, when VideoToolbox
+    /// decoded the picture and nothing made another of it: valid while
+    /// this picture lives, so the interface keeps it while the card reads
+    /// the buffer.
+    #[cfg(target_os = "macos")]
+    pub fn surface(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        self.surface.map(|surface| surface.as_ptr())
     }
 }
 
@@ -262,6 +277,15 @@ pub struct Queue {
     serial: u64,
     /// The decoder has nothing more until the next seek.
     pub finished: bool,
+    /// Pictures shown, those passed over as they came too late, and the
+    /// times the decoder ran dry while playing, for the log as the player
+    /// goes.
+    pub shown_count: u64,
+    pub passed_over: u64,
+    pub ran_dry: u64,
+    dry: bool,
+    /// When the first picture showed, to tell how long playing took.
+    pub first_shown: Option<std::time::Instant>,
 }
 
 /// How many pictures are decoded ahead.
@@ -303,16 +327,33 @@ impl Queue {
             .shown
             .as_ref()
             .is_some_and(|shown| shown.serial == self.serial);
+        let mut taken = 0;
         if !shown_is_current && let Some(first) = self.frames.pop_front() {
             self.shown = Some(first);
+            taken += 1;
         }
         while let Some(next) = self.frames.front() {
             if next.position > now {
                 break;
             }
             self.shown = self.frames.pop_front();
+            taken += 1;
+        }
+        if taken > 0 {
+            self.shown_count += 1;
+            self.passed_over += taken - 1;
+            self.first_shown.get_or_insert_with(std::time::Instant::now);
         }
         self.shown.clone()
+    }
+
+    /// Notes whether the decoder has run dry while playing: each time it
+    /// does, from having pictures ready, counts once.
+    pub fn note_dry(&mut self, dry: bool) {
+        if dry && !self.dry {
+            self.ran_dry += 1;
+        }
+        self.dry = dry;
     }
 
     /// The picture shown, without moving on.
@@ -378,6 +419,23 @@ mod tests {
             Ok(frame) => frame,
             Err(_) => panic!("a readable layout"),
         }
+    }
+
+    #[test]
+    fn counts_pictures_shown_passed_over_and_running_dry() {
+        let mut queue = Queue::default();
+        for position in [0.0, 0.04, 0.08, 0.12] {
+            queue.push(frame(0, position));
+        }
+        queue.take_due(0.0);
+        queue.take_due(0.09);
+        assert_eq!((queue.shown_count, queue.passed_over), (2, 1));
+        assert!(queue.first_shown.is_some());
+        queue.note_dry(true);
+        queue.note_dry(true);
+        queue.note_dry(false);
+        queue.note_dry(true);
+        assert_eq!(queue.ran_dry, 2, "each time it runs dry counts once");
     }
 
     #[test]
