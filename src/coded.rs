@@ -279,12 +279,16 @@ impl LowDelay {
 }
 
 /// A camera whose pictures plaa codes as H.264 itself, with little delay,
-/// for one that codes none that can go out as they are.
+/// for one that codes none that can go out as they are: on a Mac through
+/// AVFoundation and VideoToolbox, with no FFmpeg between them, else
+/// through FFmpeg's input and encoder.
 pub struct EncodedCamera {
-    capture: Capture,
-    frames: Arc<crate::capture::Frames>,
+    capture: Option<Capture>,
+    frames: Option<Arc<crate::capture::Frames>>,
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    _mac: Option<crate::capture::camera_avf::Encoding>,
 }
 
 impl EncodedCamera {
@@ -296,8 +300,26 @@ impl EncodedCamera {
         size: (u32, u32),
         rate: u32,
         bits: usize,
-        mut picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+        picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
     ) -> Result<Self, String> {
+        let picture = Arc::new(Mutex::new(picture));
+        #[cfg(target_os = "macos")]
+        if camera.input == "avfoundation" {
+            match crate::capture::camera_avf::Encoding::open(camera, size, rate, bits, to(&picture))
+            {
+                Ok(mac) => {
+                    return Ok(Self {
+                        capture: None,
+                        frames: None,
+                        quit: Arc::new(AtomicBool::new(false)),
+                        thread: None,
+                        _mac: Some(mac),
+                    });
+                }
+                Err(error) => eprintln!("plaa: {} through AVFoundation: {error}", camera.name),
+            }
+        }
+        let mut picture = to(&picture);
         let capture = Capture::camera(camera)?;
         let frames = capture.frames();
         frames.start(Some(Duration::from_secs(1) / rate.max(1)));
@@ -332,27 +354,39 @@ impl EncodedCamera {
             .recv_timeout(OPENING)
             .map_err(|_| "the encoder did not open".to_owned())??;
         Ok(Self {
-            capture,
-            frames,
+            capture: Some(capture),
+            frames: Some(frames),
             quit,
             thread: Some(thread),
+            #[cfg(target_os = "macos")]
+            _mac: None,
         })
     }
 
     /// Why the camera stopped sending pictures, once it has.
     pub fn ended_because(&self) -> Option<String> {
-        self.capture.ended_because()
+        self.capture.as_ref().and_then(Capture::ended_because)
     }
 }
 
 impl Drop for EncodedCamera {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Relaxed);
-        self.frames.end();
+        if let Some(frames) = &self.frames {
+            frames.end();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// Hands each access unit to `picture`, which another may share.
+fn to<P: FnMut(Vec<u8>, Instant) + Send + 'static>(
+    picture: &Arc<Mutex<P>>,
+) -> impl FnMut(Vec<u8>, Instant) + Send + 'static {
+    let picture = picture.clone();
+    move |data, at| (picture.lock().unwrap_or_else(PoisonError::into_inner))(data, at)
 }
 
 /// The camera's input opened in `mode`, and its stream of pictures.

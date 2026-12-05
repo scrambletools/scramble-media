@@ -1,11 +1,12 @@
 //! The cameras macOS lists, through AVFoundation: built in, plugged in,
-//! and iPhones as Continuity Camera. FFmpeg's avfoundation input opens
-//! them by name.
+//! and iPhones as Continuity Camera, by name, as `camera_avf` opens them
+//! and FFmpeg's avfoundation input could.
 
 #![allow(unsafe_code)]
 
+use objc2::rc::Retained;
 use objc2_av_foundation::{
-    AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
     AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeContinuityCamera,
     AVCaptureDeviceTypeExternal, AVMediaTypeVideo,
 };
@@ -13,9 +14,10 @@ use objc2_foundation::NSArray;
 
 use super::Camera;
 
-pub fn cameras() -> Vec<Camera> {
+/// The video devices macOS lists: built in, plugged in, and iPhones.
+fn devices() -> Vec<Retained<AVCaptureDevice>> {
     // SAFETY: AVFoundation's discovery of video devices, with its own
-    // constants, and plain queries of what it found.
+    // constants.
     unsafe {
         let Some(video) = AVMediaTypeVideo else {
             return Vec::new();
@@ -31,17 +33,29 @@ pub fn cameras() -> Vec<Camera> {
                 Some(video),
                 AVCaptureDevicePosition::Unspecified,
             );
-        session
-            .devices()
-            .iter()
-            .map(|device| {
-                let name = device.localizedName().to_string();
-                Camera {
-                    input: "avfoundation".to_owned(),
-                    id: name.clone(),
-                    name,
-                }
-            })
-            .collect()
+        session.devices().to_vec()
     }
+}
+
+pub fn cameras() -> Vec<Camera> {
+    devices()
+        .iter()
+        .map(|device| {
+            // SAFETY: a plain query of a device the system listed.
+            let name = unsafe { device.localizedName() }.to_string();
+            Camera {
+                input: "avfoundation".to_owned(),
+                id: name.clone(),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// The device `cameras` lists by `name`.
+pub(super) fn device(name: &str) -> Option<Retained<AVCaptureDevice>> {
+    devices()
+        .into_iter()
+        // SAFETY: as in `cameras`.
+        .find(|device| unsafe { device.localizedName() }.to_string() == name)
 }

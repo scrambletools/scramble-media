@@ -243,6 +243,9 @@ pub struct Capture {
     #[cfg(target_os = "macos")]
     capture: Option<screen_capture_kit::Capture>,
     camera: Option<camera_capture::Capture>,
+    /// A Mac's camera, through AVFoundation.
+    #[cfg(target_os = "macos")]
+    mac_camera: Option<camera_avf::Capture>,
 }
 
 /// A camera there is to record: the FFmpeg device input that reads it
@@ -336,6 +339,11 @@ pub struct Preview {
 #[path = "camera_macos.rs"]
 mod camera_macos;
 
+/// A Mac's cameras through AVFoundation itself, at the rate they give.
+#[cfg(target_os = "macos")]
+#[path = "camera_avf.rs"]
+pub(crate) mod camera_avf;
+
 /// A screen to record on Windows or macOS, by its number in the order the
 /// system lists screens in from 0, or a window, by the system's id of it.
 #[cfg(any(windows, target_os = "macos"))]
@@ -389,6 +397,19 @@ impl Capture {
             camera: true,
             ..CaptureShared::default()
         });
+        // A Mac's camera through AVFoundation, at the rate it gives;
+        // FFmpeg's input where that will not open it.
+        #[cfg(target_os = "macos")]
+        if camera.input == "avfoundation" {
+            match camera_avf::Capture::open(camera, frames.clone(), shared.clone()) {
+                Ok(capture) => {
+                    let mut taking = Self::taking(frames, shared);
+                    taking.mac_camera = Some(capture);
+                    return Ok(taking);
+                }
+                Err(error) => eprintln!("plaa: {} through AVFoundation: {error}", camera.name),
+            }
+        }
         let capture = camera_capture::Capture::open(camera, frames.clone(), shared.clone())?;
         let mut taking = Self::taking(frames, shared);
         taking.camera = Some(capture);
@@ -405,6 +426,8 @@ impl Capture {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             capture: None,
             camera: None,
+            #[cfg(target_os = "macos")]
+            mac_camera: None,
         }
     }
 
@@ -578,6 +601,8 @@ impl Drop for Capture {
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         drop(self.capture.take());
         drop(self.camera.take());
+        #[cfg(target_os = "macos")]
+        drop(self.mac_camera.take());
     }
 }
 
@@ -959,7 +984,10 @@ mod camera_capture {
 
     /// The options to open a camera with, the most wanted first: a
     /// camera's best is often MJPEG, as raw pictures of a large size come
-    /// slowly over USB, and macOS's needs a rate it offers.
+    /// slowly over USB, and macOS's needs a rate it offers, and a pixel
+    /// format it gives: FFmpeg asks for yuv420p unless told, which many
+    /// cameras don't give there, as a Logitech C270, while NV12 is what
+    /// macOS's cameras give and VideoToolbox codes.
     fn attempts(input: &str) -> Vec<Vec<(&'static str, &'static str)>> {
         match input {
             "v4l2" => vec![
@@ -972,9 +1000,17 @@ mod camera_capture {
                 vec![],
             ],
             "avfoundation" => vec![
-                vec![("video_size", "1920x1080"), ("framerate", "30")],
-                vec![("video_size", "1280x720"), ("framerate", "30")],
-                vec![("framerate", "30")],
+                vec![
+                    ("pixel_format", "nv12"),
+                    ("video_size", "1920x1080"),
+                    ("framerate", "30"),
+                ],
+                vec![
+                    ("pixel_format", "nv12"),
+                    ("video_size", "1280x720"),
+                    ("framerate", "30"),
+                ],
+                vec![("pixel_format", "nv12"), ("framerate", "30")],
             ],
             _ => vec![vec![]],
         }
@@ -1041,6 +1077,10 @@ mod camera_capture {
         }
     }
 
+    /// How long the camera's thread waits before reading again, while its
+    /// next picture is yet to come.
+    const AGAIN: Duration = Duration::from_millis(2);
+
     /// A camera opened: its input, the stream of pictures, and their
     /// decoder.
     type Opened = (
@@ -1089,11 +1129,24 @@ mod camera_capture {
         let mut decoded = ffmpeg::frame::Video::empty();
         let mut previewer: Option<((u32, u32, Pixel), scaling::Context)> = None;
         let mut count = 0;
-        for (stream, packet) in input.packets() {
+        loop {
             if quit.load(Ordering::Relaxed) {
                 return;
             }
-            if stream.index() != index || decoder.send_packet(&packet).is_err() {
+            // Read here rather than through ffmpeg-next's packets(), which
+            // ends at the first error: macOS's cameras answer EAGAIN while
+            // their next picture is yet to come.
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut input) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
+                    std::thread::sleep(AGAIN);
+                    continue;
+                }
+                Err(ffmpeg::Error::InvalidData) => continue,
+                Err(_) => break,
+            }
+            if packet.stream() != index || decoder.send_packet(&packet).is_err() {
                 continue;
             }
             while decoder.receive_frame(&mut decoded).is_ok() {
@@ -1120,7 +1173,7 @@ mod camera_capture {
     }
 
     /// `frame` made small, as RGBA, through a scaler kept for its shape.
-    fn preview(
+    pub(super) fn preview(
         frame: &ffmpeg::frame::Video,
         (width, height, format): (u32, u32, Pixel),
         previewer: &mut Option<((u32, u32, Pixel), scaling::Context)>,

@@ -1,0 +1,668 @@
+//! A Mac's cameras through AVFoundation itself. FFmpeg's avfoundation
+//! input settles on a format a camera gives uncompressed over USB, at a
+//! third of the rate a camera can: a Logitech C270 gives 1280x720 at about
+//! 10 pictures a second that way, and at 30 as macOS's own NV12, which
+//! macOS decodes from the camera's MJPEG, as FaceTime takes it. Here the
+//! session opens the camera's NV12 format of the size wanted with the most
+//! pictures a second, kept to its own frame duration, and hands each
+//! picture over as it comes: copied into FFmpeg's frames for a recording
+//! and the preview, or straight to VideoToolbox, coded as H.264 with
+//! little delay, for a call.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{c_int, c_void};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use dispatch2::{DispatchQueue, DispatchRetained};
+use ffmpeg::format::Pixel;
+use ffmpeg::software::scaling;
+use ffmpeg_next as ffmpeg;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_av_foundation::{
+    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceFormat, AVCaptureDeviceInput,
+    AVCaptureOutput, AVCaptureSession, AVCaptureVideoDataOutput,
+    AVCaptureVideoDataOutputSampleBufferDelegate,
+};
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_media::{
+    CMFormatDescription, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions,
+    CMVideoFormatDescriptionGetH264ParameterSetAtIndex, kCMVideoCodecType_H264,
+};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2_video_toolbox::{
+    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
+    kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
+    kVTProfileLevel_H264_Main_AutoLevel, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+};
+
+use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
+
+/// macOS's NV12, video range, as cameras give it.
+const NV12: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+/// The most pictures a second a camera is opened at.
+const RATE: f64 = 30.0;
+/// A rate at least this high counts as smooth, when choosing a format.
+const SMOOTH: f64 = 25.0;
+/// The size a recording's camera is opened at, at most.
+const RECORDING: (u32, u32) = (1920, 1080);
+const START_CODE: [u8; 4] = [0, 0, 0, 1];
+/// An H.264 NAL unit's type: an IDR slice.
+const IDR: u8 = 5;
+
+/// What each picture goes to, on the session's own queue, with when it
+/// came.
+type Take = Box<dyn Fn(&CVPixelBuffer, Instant) + Send + Sync>;
+
+/// Where a coder's access units go, with when their pictures were taken.
+type Picture = Box<dyn FnMut(Vec<u8>, Instant) + Send>;
+
+/// A format considered: how well it suits, by `choose`'s order, and the
+/// format with the frame duration to keep it to.
+type Candidate = (
+    (bool, bool, bool, i64),
+    Retained<AVCaptureDeviceFormat>,
+    CMTime,
+);
+
+struct Ivars {
+    take: Take,
+}
+
+define_class!(
+    /// Takes the session's pictures.
+    #[unsafe(super(NSObject))]
+    #[name = "PlaaCameraTaker"]
+    #[ivars = Ivars]
+    struct Taker;
+
+    unsafe impl NSObjectProtocol for Taker {}
+
+    unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for Taker {
+        #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
+        fn did_output(
+            &self,
+            _output: &AVCaptureOutput,
+            sample: &CMSampleBuffer,
+            _connection: &AVCaptureConnection,
+        ) {
+            let at = Instant::now();
+            // SAFETY: the sample buffer is the callback's, valid for it.
+            if let Some(pixels) = unsafe { sample.image_buffer() } {
+                (self.ivars().take)(&pixels, at);
+            }
+        }
+    }
+);
+
+impl Taker {
+    fn new(take: Take) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(Ivars { take });
+        // SAFETY: NSObject's init, on an object just allocated.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// A camera's pictures, as AVFoundation gives them. Dropping it stops
+/// them.
+struct Session {
+    session: Retained<AVCaptureSession>,
+    _taker: Retained<Taker>,
+    _queue: DispatchRetained<DispatchQueue>,
+}
+
+// SAFETY: a capture session's methods may be called from any thread; the
+// taker and queue are only kept alive here.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// Opens the camera named `name` at most `wanted` big, as `choose`
+    /// says, handing each picture to `take`.
+    fn open(name: &str, wanted: (u32, u32), take: Take) -> Result<Self, String> {
+        let device = camera_macos::device(name).ok_or_else(|| format!("{name} is gone"))?;
+        // SAFETY: AVFoundation's capture objects, set up as its
+        // documentation says: the format and frame duration set with the
+        // device locked, once the session has it, taken from what the
+        // format offers (another duration throws).
+        unsafe {
+            let (format, duration) =
+                choose(&device, wanted).ok_or("the camera offers no pictures")?;
+            let session = AVCaptureSession::new();
+            session.beginConfiguration();
+            let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
+                .map_err(|error| error.localizedDescription().to_string())?;
+            if !session.canAddInput(&input) {
+                session.commitConfiguration();
+                return Err("the camera cannot be opened".to_owned());
+            }
+            session.addInput(&input);
+            let output = AVCaptureVideoDataOutput::new();
+            let key: &NSString = &*(kCVPixelBufferPixelFormatTypeKey as *const CFString).cast();
+            let nv12 = NSNumber::numberWithUnsignedInt(NV12);
+            let nv12: &AnyObject = &nv12;
+            let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[nv12]);
+            output.setVideoSettings(Some(&settings));
+            output.setAlwaysDiscardsLateVideoFrames(true);
+            let taker = Taker::new(take);
+            let queue = DispatchQueue::new("run.plaa.camera", None);
+            output.setSampleBufferDelegate_queue(
+                Some(ProtocolObject::from_ref(&*taker)),
+                Some(&queue),
+            );
+            if !session.canAddOutput(&output) {
+                session.commitConfiguration();
+                return Err("the camera's pictures cannot be taken".to_owned());
+            }
+            session.addOutput(&output);
+            device
+                .lockForConfiguration()
+                .map_err(|error| error.localizedDescription().to_string())?;
+            device.setActiveFormat(&format);
+            device.setActiveVideoMinFrameDuration(duration);
+            device.setActiveVideoMaxFrameDuration(duration);
+            session.commitConfiguration();
+            session.startRunning();
+            device.unlockForConfiguration();
+            Ok(Self {
+                session,
+                _taker: taker,
+                _queue: queue,
+            })
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: stopping a session that runs; it waits for the queue.
+        unsafe { self.session.stopRunning() };
+    }
+}
+
+/// The camera's NV12 format to open at most `wanted` big, with the frame
+/// duration to keep it to: the format of that size, else the largest that
+/// fits, else the smallest, those that come smoothly first, each at its
+/// most pictures a second up to `RATE`.
+///
+/// # Safety
+/// The device's formats are AVFoundation's.
+unsafe fn choose(
+    device: &AVCaptureDevice,
+    wanted: (u32, u32),
+) -> Option<(Retained<AVCaptureDeviceFormat>, CMTime)> {
+    let mut best: Option<Candidate> = None;
+    // SAFETY: plain queries of the formats the device lists.
+    unsafe {
+        for format in device.formats().iter() {
+            let description = format.formatDescription();
+            if description.media_sub_type() != NV12 {
+                continue;
+            }
+            let size = CMVideoFormatDescriptionGetDimensions(&description);
+            let size = (size.width.max(0) as u32, size.height.max(0) as u32);
+            let Some((rate, duration)) = fastest(&format) else {
+                continue;
+            };
+            let area = i64::from(size.0) * i64::from(size.1);
+            let fits = size.0 <= wanted.0 && size.1 <= wanted.1;
+            let key = (
+                size == wanted,
+                rate >= SMOOTH,
+                fits,
+                if fits { area } else { -area },
+            );
+            if best.as_ref().is_none_or(|(kept, _, _)| key > *kept) {
+                best = Some((key, format, duration));
+            }
+        }
+    }
+    best.map(|(_, format, duration)| (format, duration))
+}
+
+/// A format's most pictures a second up to `RATE`, and the frame duration
+/// that keeps it there: within a range that spans `RATE`, its own; else
+/// the fastest single rate a range gives at most, by that range's
+/// duration, as a camera's "30" may be 30.00003.
+///
+/// # Safety
+/// The format is AVFoundation's.
+unsafe fn fastest(format: &AVCaptureDeviceFormat) -> Option<(f64, CMTime)> {
+    let mut best: Option<(f64, CMTime)> = None;
+    // SAFETY: plain queries of the format's rate ranges.
+    unsafe {
+        for range in format.videoSupportedFrameRateRanges().iter() {
+            let (low, high) = (range.minFrameRate(), range.maxFrameRate());
+            let found = if high - low > 0.5 && low <= RATE && RATE <= high {
+                (RATE, CMTime::new(1, RATE as i32))
+            } else if high <= RATE + 0.5 {
+                (high, range.minFrameDuration())
+            } else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(rate, _)| found.0 > *rate) {
+                best = Some(found);
+            }
+        }
+    }
+    best
+}
+
+/// A camera's pictures, made FFmpeg frames as they come, into `Frames`,
+/// with its preview kept up, for a recording.
+pub(super) struct Capture {
+    _session: Session,
+}
+
+/// FFmpeg's scaler for the preview, as the session's queue uses it, one
+/// picture at a time.
+struct Previewer(Option<((u32, u32, Pixel), scaling::Context)>);
+
+// SAFETY: FFmpeg's scaling context may be used on any thread, one at a
+// time, as the mutex holding it sees to.
+unsafe impl Send for Previewer {}
+
+impl Capture {
+    pub(super) fn open(
+        camera: &Camera,
+        frames: Arc<Frames>,
+        shared: Arc<CaptureShared>,
+    ) -> Result<Self, String> {
+        let previewer = Mutex::new(Previewer(None));
+        let count = AtomicU64::new(0);
+        let take: Take = Box::new(move |pixels: &CVPixelBuffer, at: Instant| {
+            let Some(frame) = nv12_frame(pixels) else {
+                return;
+            };
+            let shape = (frame.width(), frame.height(), frame.format());
+            *shared.size.lock().unwrap_or_else(PoisonError::into_inner) = Some((shape.0, shape.1));
+            let count = count.fetch_add(1, Ordering::Relaxed) + 1;
+            let preview = {
+                let mut previewer = previewer.lock().unwrap_or_else(PoisonError::into_inner);
+                camera_capture::preview(&frame, shape, &mut previewer.0, count)
+            };
+            if let Some(preview) = preview {
+                *shared
+                    .preview
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(preview));
+            }
+            if frames.wanted(at) {
+                frames.push(at, frame);
+            }
+        });
+        Ok(Self {
+            _session: Session::open(&camera.id, RECORDING, take)?,
+        })
+    }
+}
+
+/// `pixels`, macOS's NV12, copied into an FFmpeg frame.
+fn nv12_frame(pixels: &CVPixelBuffer) -> Option<ffmpeg::frame::Video> {
+    let (width, height) = (
+        CVPixelBufferGetWidth(pixels),
+        CVPixelBufferGetHeight(pixels),
+    );
+    if CVPixelBufferGetPixelFormatType(pixels) != NV12 || width == 0 || height == 0 {
+        return None;
+    }
+    let mut frame = ffmpeg::frame::Video::new(Pixel::NV12, width as u32, height as u32);
+    // SAFETY: the buffer is locked for reading while its planes' rows are
+    // copied, each as long and as far apart as it says, into the frame's
+    // planes of the same shape.
+    unsafe {
+        if CVPixelBufferLockBaseAddress(pixels, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return None;
+        }
+        let mut copied = true;
+        for plane in 0..2 {
+            let base = CVPixelBufferGetBaseAddressOfPlane(pixels, plane).cast::<u8>();
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane);
+            let rows = CVPixelBufferGetHeightOfPlane(pixels, plane);
+            // The chroma plane's samples come in pairs.
+            let row = CVPixelBufferGetWidthOfPlane(pixels, plane) * if plane == 0 { 1 } else { 2 };
+            let target_stride = frame.stride(plane);
+            if base.is_null() || stride < row || target_stride < row {
+                copied = false;
+                break;
+            }
+            let target = frame.data_mut(plane);
+            let rows = rows.min(target.len() / target_stride);
+            for line in 0..rows {
+                let from = std::slice::from_raw_parts(base.add(line * stride), row);
+                target[line * target_stride..line * target_stride + row].copy_from_slice(from);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, CVPixelBufferLockFlags::ReadOnly);
+        copied.then_some(frame)
+    }
+}
+
+/// Where the coder's pictures go: each H.264 access unit in Annex B, with
+/// when its picture was taken.
+struct Out {
+    picture: Mutex<Picture>,
+    /// The moment presentation times count from.
+    base: Instant,
+}
+
+/// VideoToolbox coding a camera's pictures as H.264 with little delay: in
+/// real time, no pictures reordered, a key picture each second.
+struct Coder {
+    session: CFRetained<VTCompressionSession>,
+    /// What the session's callback was given, released once it is gone.
+    out: *const Out,
+    rate: u32,
+}
+
+// SAFETY: a compression session may be used from any thread, and `out`
+// is shared with its callback, which only reads it through a mutex.
+unsafe impl Send for Coder {}
+
+impl Coder {
+    /// A session for pictures `size` big, at `rate` a second and about
+    /// `bits` a second: one with low-latency rate control where macOS has
+    /// it, else an ordinary one.
+    fn open(size: (u32, u32), rate: u32, bits: usize, out: &Arc<Out>) -> Result<Self, String> {
+        let (width, height) = (
+            i32::try_from(size.0).map_err(|_| "too wide")?,
+            i32::try_from(size.1).map_err(|_| "too tall")?,
+        );
+        // SAFETY: VideoToolbox's session made with a callback of its type,
+        // whose reference is an `Out` kept alive until the session is
+        // invalidated; its properties set with values of their types,
+        // Foundation's toll-free bridged to Core Foundation's.
+        unsafe {
+            let low_latency: &NSString =
+                &*(kVTVideoEncoderSpecification_EnableLowLatencyRateControl as *const CFString)
+                    .cast();
+            let yes = NSNumber::numberWithBool(true);
+            let yes: &AnyObject = &yes;
+            let specification =
+                NSDictionary::<NSString, AnyObject>::from_slices(&[low_latency], &[yes]);
+            let specification: &CFDictionary =
+                &*(&*specification as *const NSDictionary<NSString, AnyObject>).cast();
+            let mut last = 0;
+            for specification in [Some(specification), None] {
+                let refcon = Arc::into_raw(out.clone());
+                let mut session: *mut VTCompressionSession = ptr::null_mut();
+                let status = VTCompressionSession::create(
+                    None,
+                    width,
+                    height,
+                    kCMVideoCodecType_H264,
+                    specification,
+                    None,
+                    None,
+                    Some(coded),
+                    refcon.cast_mut().cast(),
+                    NonNull::from(&mut session),
+                );
+                let Some(session) = NonNull::new(session).filter(|_| status == 0) else {
+                    drop(Arc::from_raw(refcon));
+                    last = status;
+                    continue;
+                };
+                let coder = Self {
+                    session: CFRetained::from_raw(session),
+                    out: refcon,
+                    rate,
+                };
+                coder.set(
+                    kVTCompressionPropertyKey_RealTime,
+                    &NSNumber::numberWithBool(true),
+                );
+                coder.set(
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    &NSNumber::numberWithBool(false),
+                );
+                coder.set(
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    &*(kVTProfileLevel_H264_Main_AutoLevel as *const CFString).cast::<NSString>(),
+                );
+                let rate = NSNumber::numberWithUnsignedInt(rate);
+                coder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, &rate);
+                coder.set(kVTCompressionPropertyKey_ExpectedFrameRate, &rate);
+                coder.set(
+                    kVTCompressionPropertyKey_AverageBitRate,
+                    &NSNumber::numberWithUnsignedInteger(bits),
+                );
+                return Ok(coder);
+            }
+            Err(format!("VideoToolbox would not code H.264 (status {last})"))
+        }
+    }
+
+    /// Sets the session's property `key` to `value`; one it does not take
+    /// is left as it was.
+    ///
+    /// # Safety
+    /// `value` must be of the type the property takes.
+    unsafe fn set(&self, key: &CFString, value: &NSObject) {
+        // SAFETY: Foundation's objects are Core Foundation's, toll-free
+        // bridged; the caller gives the value the property's type.
+        unsafe {
+            let value: &CFType = &*(value as *const NSObject).cast();
+            let session: &CFType = (*self.session).as_ref();
+            let _ = VTSessionSetProperty(session, key, Some(value));
+        }
+    }
+
+    /// Codes `pixels`, taken at `at`; the callback hands its access unit
+    /// over.
+    fn code(&self, pixels: &CVPixelBuffer, at: Instant) {
+        // SAFETY: `out` lives as long as the session.
+        let base = unsafe { (*self.out).base };
+        let nanos =
+            i64::try_from(at.saturating_duration_since(base).as_nanos()).unwrap_or(i64::MAX);
+        // SAFETY: a picture of the session's size, with its time in
+        // nanoseconds and a frame's duration.
+        unsafe {
+            let _ = self.session.encode_frame(
+                pixels,
+                CMTime::new(nanos, 1_000_000_000),
+                CMTime::new(1, self.rate.max(1) as i32),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+    }
+}
+
+impl Drop for Coder {
+    fn drop(&mut self) {
+        // SAFETY: invalidating the session ends its callbacks, after which
+        // the reference it was given is released.
+        unsafe {
+            self.session.invalidate();
+            drop(Arc::from_raw(self.out));
+        }
+    }
+}
+
+/// VideoToolbox's callback with a coded picture.
+unsafe extern "C-unwind" fn coded(
+    refcon: *mut c_void,
+    _frame: *mut c_void,
+    status: i32,
+    flags: VTEncodeInfoFlags,
+    sample: *mut CMSampleBuffer,
+) {
+    if status != 0 || sample.is_null() || flags.contains(VTEncodeInfoFlags::FrameDropped) {
+        return;
+    }
+    // SAFETY: the reference is the `Out` the session was made with, and
+    // the sample VideoToolbox's, both valid for the call.
+    unsafe {
+        let out = &*refcon.cast::<Out>();
+        let sample = &*sample;
+        let Some(data) = annex_b(sample) else {
+            return;
+        };
+        let time = sample.presentation_time_stamp();
+        let nanos = if time.timescale > 0 {
+            (i128::from(time.value) * 1_000_000_000 / i128::from(time.timescale)).max(0) as u64
+        } else {
+            0
+        };
+        let at = out.base + Duration::from_nanos(nanos);
+        let mut picture = out.picture.lock().unwrap_or_else(PoisonError::into_inner);
+        picture(data, at);
+    }
+}
+
+/// A coded sample's access unit in Annex B, the parameter sets before a
+/// key picture's, from the lengths VideoToolbox puts before each NAL unit.
+///
+/// # Safety
+/// `sample` must be VideoToolbox's, of H.264.
+unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
+    // SAFETY: the sample's data and format description, read as Core
+    // Media documents them.
+    unsafe {
+        let block = sample.data_buffer()?;
+        let length = block.data_length();
+        let mut avcc = vec![0u8; length];
+        if block.copy_data_bytes(0, length, NonNull::new(avcc.as_mut_ptr())?.cast()) != 0 {
+            return None;
+        }
+        let description: CFRetained<CMFormatDescription> = sample.format_description()?;
+        let (mut sets, mut header): (usize, c_int) = (0, 0);
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            &description,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sets,
+            &mut header,
+        );
+        let header = usize::try_from(header)
+            .ok()
+            .filter(|header| (1..=4).contains(header))?;
+        let mut units = Vec::new();
+        let mut at = 0;
+        while at + header <= length {
+            let size = avcc[at..at + header]
+                .iter()
+                .fold(0usize, |size, &byte| (size << 8) | usize::from(byte));
+            at += header;
+            if size == 0 || at + size > length {
+                break;
+            }
+            units.push(&avcc[at..at + size]);
+            at += size;
+        }
+        let key = units
+            .iter()
+            .any(|unit| unit.first().is_some_and(|&byte| byte & 0x1f == IDR));
+        let mut out = Vec::with_capacity(length + 64);
+        if key {
+            for index in 0..sets {
+                let (mut set, mut size): (*const u8, usize) = (ptr::null(), 0);
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    &description,
+                    index,
+                    &mut set,
+                    &mut size,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ) == 0
+                    && !set.is_null()
+                {
+                    out.extend_from_slice(&START_CODE);
+                    out.extend_from_slice(std::slice::from_raw_parts(set, size));
+                }
+            }
+        }
+        for unit in units {
+            out.extend_from_slice(&START_CODE);
+            out.extend_from_slice(unit);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// A camera coded as H.264 by VideoToolbox, as its pictures come: for a
+/// call, with no FFmpeg between them. Dropping it stops both.
+pub(crate) struct Encoding {
+    _session: Option<Session>,
+    coder: Arc<Mutex<Option<Coder>>>,
+}
+
+impl Encoding {
+    /// Opens `camera` at most `size` big, at most `rate` pictures a
+    /// second, coded at about `bits` a second, handing `picture` each
+    /// access unit in Annex B with when its picture was taken. The coder
+    /// opens with the first picture, at its size.
+    pub(crate) fn open(
+        camera: &Camera,
+        size: (u32, u32),
+        rate: u32,
+        bits: usize,
+        picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+    ) -> Result<Self, String> {
+        let out = Arc::new(Out {
+            picture: Mutex::new(Box::new(picture)),
+            base: Instant::now(),
+        });
+        let coder: Arc<Mutex<Option<Coder>>> = Arc::new(Mutex::new(None));
+        let failed = Arc::new(Mutex::new(false));
+        let take: Take = {
+            let coder = coder.clone();
+            Box::new(move |pixels: &CVPixelBuffer, at: Instant| {
+                let mut coder = coder.lock().unwrap_or_else(PoisonError::into_inner);
+                if coder.is_none() {
+                    let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *failed {
+                        return;
+                    }
+                    let shape = (
+                        CVPixelBufferGetWidth(pixels) as u32,
+                        CVPixelBufferGetHeight(pixels) as u32,
+                    );
+                    match Coder::open(shape, rate, bits, &out) {
+                        Ok(opened) => *coder = Some(opened),
+                        Err(error) => {
+                            eprintln!("plaa: {error}");
+                            *failed = true;
+                            return;
+                        }
+                    }
+                }
+                if let Some(coder) = coder.as_ref() {
+                    coder.code(pixels, at);
+                }
+            })
+        };
+        let session = Session::open(&camera.id, size, take)?;
+        Ok(Self {
+            _session: Some(session),
+            coder,
+        })
+    }
+}
+
+impl Drop for Encoding {
+    fn drop(&mut self) {
+        // The pictures stop, then the coder goes.
+        self._session = None;
+        self.coder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
