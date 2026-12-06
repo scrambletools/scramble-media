@@ -125,8 +125,35 @@ pub struct LivePicture {
     pub at: Option<Instant>,
 }
 
+/// What a live source hands the player.
+#[derive(Debug)]
+pub enum LiveItem {
+    /// A coded picture, for the player to decode.
+    Coded(LivePicture),
+    /// A picture to show as it is, as it comes: this side's own camera's,
+    /// as a Mac gives it in a call.
+    Ready(VideoFrame),
+}
+
+impl From<LivePicture> for LiveItem {
+    fn from(picture: LivePicture) -> Self {
+        Self::Coded(picture)
+    }
+}
+
 /// Waits up to the time given for a live source's next picture.
-pub type LivePictures = Box<dyn FnMut(Duration) -> Option<LivePicture> + Send>;
+pub type LivePictures = Box<dyn FnMut(Duration) -> Option<LiveItem> + Send>;
+
+/// Asks the interface to draw a live source's window now: called as each
+/// picture is ready, so it shows without waiting for the next look.
+#[derive(Clone)]
+pub struct LiveWake(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for LiveWake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LiveWake")
+    }
+}
 
 /// Where a live source's pictures come from, as a network video stream
 /// plaa watches: taken by the player that opens it, once.
@@ -176,6 +203,8 @@ pub struct Options {
     pub live: Option<LiveSound>,
     /// A live source's pictures.
     pub live_video: Option<LiveVideo>,
+    /// Wakes the interface as a live source's picture is ready to show.
+    pub live_wake: Option<LiveWake>,
 }
 
 /// Which of a source's versions to play, as an HLS stream's qualities.
@@ -207,6 +236,7 @@ impl Default for Options {
             page: None,
             live: None,
             live_video: None,
+            live_wake: None,
         }
     }
 }
@@ -324,6 +354,8 @@ pub(crate) struct Shared {
     /// The file playing, if it is one, for sound an edit mixes in from it.
     pub file: Option<PathBuf>,
     pub state: Mutex<State>,
+    /// Wakes the interface as a live source's picture is ready.
+    pub wake: Option<LiveWake>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -426,6 +458,13 @@ impl Shared {
         let target = *self.target.lock().unwrap_or_else(PoisonError::into_inner);
         target.and_then(|(of, position)| (of == serial).then_some(position))
     }
+
+    /// A live picture is ready to show: the interface draws now.
+    pub fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            (wake.0)();
+        }
+    }
 }
 
 /// A playing file. Dropping it stops playback and its threads.
@@ -468,6 +507,7 @@ impl Player {
                 _ => None,
             },
             state: Mutex::new(State::default()),
+            wake: options.live_wake.clone(),
         });
         let (commands, receiver) = mpsc::channel();
         let reader = {
@@ -789,6 +829,11 @@ impl Player {
         }
         match due.and_then(|due| self.shared.clock.instant_of(due)) {
             Some(at) => Some(at),
+            // Waiting for a live picture that wakes the window as it is
+            // ready: look again only in case one never does.
+            None if self.shared.wake.is_some() && self.shared.state().live => {
+                Some(Instant::now() + LIVE_LOOK)
+            }
             // Waiting for pictures: look again soon.
             None => soon(),
         }
@@ -1162,10 +1207,15 @@ fn read_live(
 /// looks whether to stop.
 const LIVE_WAIT: Duration = Duration::from_millis(50);
 
+/// How long a live source's window waits for its next picture before it
+/// looks again, when each picture wakes it as it is ready.
+const LIVE_LOOK: Duration = Duration::from_millis(100);
+
 /// Shows a live source's pictures, with no sound, each when it is due on
 /// the clock, which runs from when the source opened: one late shows as
-/// soon as it is decoded. It has no duration and cannot seek; paused, it
-/// lets the pictures go, and plays on from the next key picture.
+/// soon as it is decoded, and one ready to show, as it comes, in place of
+/// any still waiting. It has no duration and cannot seek; paused, it lets
+/// the pictures go, and plays on from the next key picture.
 fn read_live_video(
     source: &Source,
     options: &Options,
@@ -1187,7 +1237,10 @@ fn read_live_video(
     shared.clock.anchor(0.0, opened);
     shared.clock.set_paused(options.paused);
     let mut decoder: Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)> = None;
-    let mut announced = None;
+    // How the pictures come, as the window was last told: coded, or ready
+    // to show, with their size.
+    let mut announced: Option<Option<LiveCodec>> = None;
+    let mut ready_size = None;
     let mut need_key = true;
     let stop = |decoder: &mut Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)>| {
         if let Some((_, queue, thread)) = decoder.take() {
@@ -1195,11 +1248,54 @@ fn read_live_video(
             let _ = thread.join();
         }
     };
+    let tell = |info: &Arc<MediaInfo>| {
+        let mut state = shared.state();
+        state.info = Some(info.clone());
+        state.has_video = true;
+        state.video = Some(0);
+    };
+    // The clock keeps to the time since the source opened, as a pause or
+    // another speed moved it.
+    let keep_clock = || {
+        let now = Instant::now();
+        let real = now.saturating_duration_since(opened).as_secs_f64();
+        if (shared.clock.at(now) - real).abs() > 0.05 {
+            shared.clock.anchor(real, now);
+        }
+    };
     while !shared.stopping() {
         // Nothing asked of the player changes what a live picture shows.
         for _ in commands.try_iter() {}
-        let Some(picture) = pictures(LIVE_WAIT) else {
-            continue;
+        let picture = match pictures(LIVE_WAIT) {
+            None => continue,
+            Some(LiveItem::Coded(picture)) => picture,
+            Some(LiveItem::Ready(mut frame)) => {
+                if shared.clock.paused() {
+                    continue;
+                }
+                // The window fits the first picture, and again pictures
+                // of another size; coded ones after these start afresh.
+                let size = (frame.width, frame.height);
+                if announced != Some(None) || ready_size != Some(size) {
+                    let info = live_info(source, ffmpeg::codec::Id::RAWVIDEO, size);
+                    tell(&info);
+                    stop(&mut decoder);
+                    if announced.is_none() {
+                        events(Event::Opened { info, cover: None });
+                    }
+                    announced = Some(None);
+                    ready_size = Some(size);
+                    need_key = true;
+                }
+                keep_clock();
+                let position = opened.elapsed().as_secs_f64();
+                frame.position = position;
+                frame.serial = shared.serial.load(Ordering::Relaxed);
+                shared.buffered.store(position.to_bits(), Ordering::Relaxed);
+                shared.video().push_live(frame);
+                shared.wake();
+                continue;
+            }
         };
         if shared.clock.paused() {
             need_key = true;
@@ -1211,40 +1307,13 @@ fn read_live_video(
         need_key = false;
         // The window fits the first picture, and again a stream that
         // changed its coding.
-        if announced != Some(picture.codec) {
-            let Some((width, height)) =
-                decode::live_picture_size(picture.codec.id(), &picture.data)
-            else {
+        if announced != Some(Some(picture.codec)) {
+            let Some(size) = decode::live_picture_size(picture.codec.id(), &picture.data) else {
                 need_key = true;
                 continue;
             };
-            let codec = ffmpeg::decoder::find(picture.codec.id());
-            let info = Arc::new(MediaInfo {
-                format: source.name(),
-                video: vec![crate::info::VideoTrack {
-                    track: crate::info::Track {
-                        codec: codec
-                            .map(|codec| codec.name().to_owned())
-                            .unwrap_or_default(),
-                        codec_name: codec
-                            .map(|codec| codec.description().to_owned())
-                            .unwrap_or_default(),
-                        default: true,
-                        ..crate::info::Track::default()
-                    },
-                    width,
-                    height,
-                    aspect: f64::from(width) / f64::from(height.max(1)),
-                    ..crate::info::VideoTrack::default()
-                }],
-                ..MediaInfo::default()
-            });
-            {
-                let mut state = shared.state();
-                state.info = Some(info.clone());
-                state.has_video = true;
-                state.video = Some(0);
-            }
+            let info = live_info(source, picture.codec.id(), size);
+            tell(&info);
             stop(&mut decoder);
             match decode::spawn_live_video(picture.codec.id(), options.hardware, shared.clone()) {
                 Ok(((queue, thread), device)) => {
@@ -1259,18 +1328,12 @@ fn read_live_video(
             if announced.is_none() {
                 events(Event::Opened { info, cover: None });
             }
-            announced = Some(picture.codec);
+            announced = Some(Some(picture.codec));
         }
         let Some((_, queue, _)) = &decoder else {
             continue;
         };
-        // The clock keeps to the time since the source opened, as a pause
-        // or another speed moved it.
-        let now = Instant::now();
-        let real = now.saturating_duration_since(opened).as_secs_f64();
-        if (shared.clock.at(now) - real).abs() > 0.05 {
-            shared.clock.anchor(real, now);
-        }
+        keep_clock();
         let position = picture
             .at
             .unwrap_or_else(Instant::now)
@@ -1288,6 +1351,36 @@ fn read_live_video(
         queue.put(Item::Packet(serial, Span::WHOLE, packet));
     }
     stop(&mut decoder);
+}
+
+/// What a live source's window is told it shows: one video track of
+/// `codec`, `width` by `height`.
+fn live_info(
+    source: &Source,
+    codec: ffmpeg::codec::Id,
+    (width, height): (u32, u32),
+) -> Arc<MediaInfo> {
+    let codec = ffmpeg::decoder::find(codec);
+    Arc::new(MediaInfo {
+        format: source.name(),
+        video: vec![crate::info::VideoTrack {
+            track: crate::info::Track {
+                codec: codec
+                    .map(|codec| codec.name().to_owned())
+                    .unwrap_or_default(),
+                codec_name: codec
+                    .map(|codec| codec.description().to_owned())
+                    .unwrap_or_default(),
+                default: true,
+                ..crate::info::Track::default()
+            },
+            width,
+            height,
+            aspect: f64::from(width) / f64::from(height.max(1)),
+            ..crate::info::VideoTrack::default()
+        }],
+        ..MediaInfo::default()
+    })
 }
 
 fn read(
@@ -2415,4 +2508,65 @@ pub(crate) fn packet_end(
     let begins = packet.pts().or(packet.dts())?;
     let seconds = crate::info::seconds(begins + packet.duration().max(0), time_base)?;
     Some(seconds - start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture ready to show, 4 by 4.
+    fn ready() -> VideoFrame {
+        let mut picture = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, 4, 4);
+        picture.set_color_range(ffmpeg::color::Range::MPEG);
+        match VideoFrame::wrap(picture, 0, 0.0, 1.0, 0) {
+            Ok(frame) => frame,
+            Err(_) => panic!("NV12 is read as it is"),
+        }
+    }
+
+    #[test]
+    fn a_ready_live_picture_shows_as_it_comes_and_wakes_the_window() {
+        let (sent, pictures) = mpsc::sync_channel(2);
+        let woken = Arc::new(AtomicU64::new(0));
+        let options = Options {
+            live_video: Some(LiveVideo::new(Box::new(move |timeout| {
+                pictures.recv_timeout(timeout).ok()
+            }))),
+            live_wake: Some(LiveWake(Arc::new({
+                let woken = woken.clone();
+                move || {
+                    woken.fetch_add(1, Ordering::Relaxed);
+                }
+            }))),
+            ..Options::default()
+        };
+        let player = Player::open(
+            Source::Live {
+                id: "own".into(),
+                name: "Own".into(),
+            },
+            options,
+            |_| {},
+        );
+        sent.send(LiveItem::Ready(ready()))
+            .expect("the player takes pictures");
+        let started = Instant::now();
+        let shown = loop {
+            if let Some(shown) = player.picture() {
+                break shown;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the picture never showed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((shown.width, shown.height), (4, 4));
+        assert!(woken.load(Ordering::Relaxed) >= 1, "the window was woken");
+        let asked = player.next_redraw().expect("it looks again in time");
+        assert!(
+            asked > Instant::now() + Duration::from_millis(50),
+            "it waits to be woken rather than looking again soon"
+        );
+    }
 }

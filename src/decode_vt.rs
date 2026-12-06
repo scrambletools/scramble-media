@@ -529,7 +529,7 @@ unsafe extern "C" fn forget(opaque: *mut c_void, _data: *mut u8) {
 /// planes are its own memory, not a copy: the frame holds it locked for
 /// reading until FFmpeg frees the frame, and notes it in `opaque_ref`, for
 /// `surface_of`.
-fn wrap(image: &CVImageBuffer, pixel: Pixel) -> Option<ffmpeg::frame::Video> {
+pub(crate) fn wrap(image: &CVImageBuffer, pixel: Pixel) -> Option<ffmpeg::frame::Video> {
     let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
     let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
     // SAFETY: the buffer is locked for reading before its planes' addresses

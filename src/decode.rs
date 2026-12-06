@@ -25,7 +25,7 @@ use crate::subtitle::{self, Cue, PictureCue, SubtitlePicture};
 #[path = "decode_vt.rs"]
 mod decode_vt;
 #[cfg(target_os = "macos")]
-pub(crate) use decode_vt::{Surface, surface_of};
+pub(crate) use decode_vt::{Surface, surface_of, wrap as wrap_pixels};
 
 /// A still picture as RGBA, such as cover art.
 #[derive(Clone, PartialEq, Eq)]
@@ -752,6 +752,8 @@ impl VideoDecoder {
                 .0;
         }
         video.push(picture);
+        drop(video);
+        self.shared.wake();
     }
 }
 

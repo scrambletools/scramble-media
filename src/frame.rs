@@ -303,6 +303,15 @@ impl Queue {
         }
     }
 
+    /// Queues a live picture that shows as it comes in place of any still
+    /// waiting, so no more of a camera's buffers are held than are shown.
+    pub fn push_live(&mut self, frame: VideoFrame) {
+        if frame.serial == self.serial {
+            self.frames.clear();
+        }
+        self.push(frame);
+    }
+
     /// Drops every picture waiting and takes only `serial`'s from now on,
     /// keeping the one shown until a new one comes.
     pub fn flush(&mut self, serial: u64) {
@@ -460,6 +469,17 @@ mod tests {
         queue.push(frame(1, 30.0));
         assert!(queue.has_new());
         assert_eq!(queue.take_due(0.0).unwrap().position, 30.0);
+    }
+
+    #[test]
+    fn a_live_picture_takes_the_place_of_those_waiting() {
+        let mut queue = Queue::default();
+        queue.push(frame(0, 0.0));
+        queue.push(frame(0, 0.04));
+        queue.push_live(frame(0, 0.08));
+        assert_eq!(queue.next_due(), Some(0.08));
+        assert_eq!(queue.take_due(0.08).unwrap().position, 0.08);
+        assert!(queue.is_empty());
     }
 
     #[test]

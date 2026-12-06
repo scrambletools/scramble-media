@@ -38,8 +38,8 @@ pub use edit::{Clip, Edit, Feed, OWN, Other, Track, Transform};
 pub use frame::VideoFrame;
 pub use info::MediaInfo;
 pub use player::{
-    Event, LiveCodec, LivePicture, LivePictures, LivePull, LiveSound, LiveVideo, Options, Player,
-    Quality, Source, Status,
+    Event, LiveCodec, LiveItem, LivePicture, LivePictures, LivePull, LiveSound, LiveVideo,
+    LiveWake, Options, Player, Quality, Source, Status,
 };
 pub use subtitle::SubtitlePicture;
 pub use thumbnails::{Thumbnail, Thumbnails};

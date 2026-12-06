@@ -305,11 +305,43 @@ impl EncodedCamera {
         bits: usize,
         picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::open_with(camera, size, rate, bits, picture, None)
+    }
+
+    /// As `open`, also handing `shown` each picture as the camera gives
+    /// it, to show this side's own as it is: a Mac's camera does, through
+    /// AVFoundation; elsewhere `shown` is never called.
+    pub fn open_showing(
+        camera: &Camera,
+        size: (u32, u32),
+        rate: u32,
+        bits: usize,
+        picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+        shown: impl FnMut(crate::VideoFrame) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::open_with(camera, size, rate, bits, picture, Some(Box::new(shown)))
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn open_with(
+        camera: &Camera,
+        size: (u32, u32),
+        rate: u32,
+        bits: usize,
+        picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+        shown: Option<Box<dyn FnMut(crate::VideoFrame) + Send>>,
+    ) -> Result<Self, String> {
         let picture = Arc::new(Mutex::new(picture));
         #[cfg(target_os = "macos")]
         if camera.input == "avfoundation" {
-            match crate::capture::camera_avf::Encoding::open(camera, size, rate, bits, to(&picture))
-            {
+            match crate::capture::camera_avf::Encoding::open(
+                camera,
+                size,
+                rate,
+                bits,
+                to(&picture),
+                shown,
+            ) {
                 Ok(mac) => {
                     return Ok(Self {
                         capture: None,

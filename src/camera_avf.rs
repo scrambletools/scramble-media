@@ -7,7 +7,8 @@
 //! pictures a second, kept to its own frame duration, and hands each
 //! picture over as it comes: copied into FFmpeg's frames for a recording
 //! and the preview, or straight to VideoToolbox, coded as H.264 with
-//! little delay, for a call.
+//! little delay, for a call, whose window shows them as they come too:
+//! the camera's own buffers, not a copy.
 
 #![allow(unsafe_code)]
 
@@ -38,8 +39,9 @@ use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
     CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use objc2_video_toolbox::{
@@ -51,6 +53,7 @@ use objc2_video_toolbox::{
 };
 
 use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
+use crate::frame::VideoFrame;
 
 /// macOS's NV12, video range, as cameras give it.
 const NV12: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -70,6 +73,9 @@ type Take = Box<dyn Fn(&CVPixelBuffer, Instant) + Send + Sync>;
 
 /// Where a coder's access units go, with when their pictures were taken.
 type Picture = Box<dyn FnMut(Vec<u8>, Instant) + Send>;
+
+/// Where a call's camera shows its own pictures as they come.
+pub(crate) type Shown = Box<dyn FnMut(VideoFrame) + Send>;
 
 /// A format considered: how well it suits, by `choose`'s order, and the
 /// format with the frame duration to keep it to.
@@ -331,6 +337,41 @@ impl Capture {
         Ok(Self {
             _session: Session::open(&camera.id, RECORDING, take)?,
         })
+    }
+}
+
+/// `pixels`, macOS's NV12, as a picture to show as it is: its planes are
+/// the camera's own buffer, which Metal reads as it is, held while the
+/// picture lives.
+fn ready_frame(pixels: &CVPixelBuffer) -> Option<VideoFrame> {
+    if CVPixelBufferGetPixelFormatType(pixels) != NV12 {
+        return None;
+    }
+    let mut frame = crate::decode::wrap_pixels(pixels, Pixel::NV12)?;
+    frame.set_color_space(matrix_of(pixels));
+    let aspect = f64::from(frame.width()) / f64::from(frame.height().max(1));
+    VideoFrame::wrap(frame, 0, 0.0, aspect, 0).ok()
+}
+
+/// The YCbCr matrix `pixels` are marked with, as FFmpeg names it.
+fn matrix_of(pixels: &CVPixelBuffer) -> ffmpeg::color::Space {
+    // SAFETY: Core Video's constant keys and values, and an attachment of
+    // a buffer the caller holds, with no mode asked for.
+    unsafe {
+        let Some(matrix) = pixels.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut()) else {
+            return ffmpeg::color::Space::Unspecified;
+        };
+        let is = |value: &CFString| {
+            let value: &CFType = value;
+            *matrix == *value
+        };
+        if is(kCVImageBufferYCbCrMatrix_ITU_R_709_2) {
+            ffmpeg::color::Space::BT709
+        } else if is(kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
+            ffmpeg::color::Space::SMPTE170M
+        } else {
+            ffmpeg::color::Space::Unspecified
+        }
     }
 }
 
@@ -630,14 +671,16 @@ pub(crate) struct Encoding {
 impl Encoding {
     /// Opens `camera` at most `size` big, at most `rate` pictures a
     /// second, coded at about `bits` a second, handing `picture` each
-    /// access unit in Annex B with when its picture was taken. The coder
-    /// opens with the first picture, at its size.
+    /// access unit in Annex B with when its picture was taken, and
+    /// `shown`, if any, each picture as it comes, for this side's own. The
+    /// coder opens with the first picture, at its size.
     pub(crate) fn open(
         camera: &Camera,
         size: (u32, u32),
         rate: u32,
         bits: usize,
         picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+        shown: Option<Shown>,
     ) -> Result<Self, String> {
         let out = Arc::new(Out {
             picture: Mutex::new(Box::new(picture)),
@@ -645,9 +688,15 @@ impl Encoding {
         });
         let coder: Arc<Mutex<Option<Coder>>> = Arc::new(Mutex::new(None));
         let failed = Arc::new(Mutex::new(false));
+        let shown = shown.map(Mutex::new);
         let take: Take = {
             let coder = coder.clone();
             Box::new(move |pixels: &CVPixelBuffer, at: Instant| {
+                if let Some(shown) = &shown
+                    && let Some(frame) = ready_frame(pixels)
+                {
+                    (shown.lock().unwrap_or_else(PoisonError::into_inner))(frame);
+                }
                 let mut coder = coder.lock().unwrap_or_else(PoisonError::into_inner);
                 if coder.is_none() {
                     let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
