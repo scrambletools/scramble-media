@@ -14,7 +14,7 @@
 
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,17 +39,21 @@ use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
     CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
+    kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
@@ -434,6 +438,8 @@ struct Coder {
     /// What the session's callback was given, released once it is gone.
     out: *const Out,
     rate: u32,
+    /// Whether the stream says its pictures' colours yet.
+    tagged: AtomicBool,
 }
 
 // SAFETY: a compression session may be used from any thread, and `out`
@@ -488,6 +494,7 @@ impl Coder {
                     session: CFRetained::from_raw(session),
                     out: refcon,
                     rate,
+                    tagged: AtomicBool::new(false),
                 };
                 coder.set(
                     kVTCompressionPropertyKey_RealTime,
@@ -530,9 +537,47 @@ impl Coder {
         }
     }
 
+    /// Has the stream say the colours of `pixels`, as the camera marks
+    /// them, BT.709's where it marks none, before its first picture: the
+    /// primaries, transfer function and YCbCr matrix in its parameter
+    /// sets.
+    fn tag(&self, pixels: &CVPixelBuffer) {
+        // SAFETY: Core Video's and VideoToolbox's constant keys and
+        // values, an attachment of a buffer the caller holds, with no mode
+        // asked for, and the session's properties set with values of the
+        // types they take, the buffer's own attachments for its colours.
+        unsafe {
+            for (attachment, property, unsaid) in [
+                (
+                    kCVImageBufferColorPrimariesKey,
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferTransferFunctionKey,
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferYCbCrMatrixKey,
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ),
+            ] {
+                let marked = pixels.attachment(attachment, ptr::null_mut());
+                let value: &CFType = marked.as_deref().unwrap_or(unsaid);
+                let session: &CFType = (*self.session).as_ref();
+                let _ = VTSessionSetProperty(session, property, Some(value));
+            }
+        }
+    }
+
     /// Codes `pixels`, taken at `at`; the callback hands its access unit
     /// over.
     fn code(&self, pixels: &CVPixelBuffer, at: Instant) {
+        if !self.tagged.swap(true, Ordering::Relaxed) {
+            self.tag(pixels);
+        }
         // SAFETY: `out` lives as long as the session.
         let base = unsafe { (*self.out).base };
         let nanos =
@@ -787,7 +832,7 @@ impl Drop for Encoding {
 #[cfg(test)]
 mod tests {
     use objc2_core_media::kCMTimeInvalid;
-    use objc2_core_video::CVPixelBufferCreate;
+    use objc2_core_video::{CVAttachmentMode, CVPixelBufferCreate};
 
     use super::*;
 
@@ -830,5 +875,76 @@ mod tests {
         let first = units.first().expect("a coded picture");
         let sps = crate::h264::sps(first).expect("an SPS before the first picture");
         assert!(sps.basic_video(), "{sps:?}");
+    }
+
+    /// The colours the H.264 of five pictures says, a session's for the
+    /// size made, each picture given the matrix `matrix` where it says one.
+    fn coded_colours(matrix: Option<&CFString>) -> Option<ffmpeg::frame::Video> {
+        let units = Arc::new(Mutex::new(Vec::new()));
+        let kept = units.clone();
+        let out = Arc::new(Out {
+            picture: Mutex::new(Box::new(move |unit, _| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(unit);
+            })),
+            base: Instant::now(),
+        });
+        let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no VideoToolbox H.264 here to test with: {error}");
+                return None;
+            }
+        };
+        for _ in 0..5 {
+            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
+            // SAFETY: an NV12 buffer of the session's size, made here and
+            // released as it drops, marked with a matrix of Core Video's.
+            let pixels = unsafe {
+                let status =
+                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
+                assert_eq!(status, 0);
+                let pixels = CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"));
+                if let Some(matrix) = matrix {
+                    pixels.set_attachment(
+                        kCVImageBufferYCbCrMatrixKey,
+                        matrix,
+                        CVAttachmentMode::ShouldPropagate,
+                    );
+                }
+                pixels
+            };
+            coder.code(&pixels, Instant::now());
+        }
+        // SAFETY: the session lives until the coder drops.
+        unsafe {
+            coder.session.complete_frames(kCMTimeInvalid);
+        }
+        let units = units.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(crate::coded::first_decoded(&units).expect("a decoded picture"))
+    }
+
+    #[test]
+    fn a_calls_h264_says_its_cameras_colours() {
+        use ffmpeg::color::{Primaries, Space, TransferCharacteristic};
+        // A camera that marks no colours: BT.709's.
+        let Some(unmarked) = coded_colours(None) else {
+            return;
+        };
+        assert_eq!(unmarked.color_space(), Space::BT709);
+        assert_eq!(unmarked.color_primaries(), Primaries::BT709);
+        assert_eq!(
+            unmarked.color_transfer_characteristic(),
+            TransferCharacteristic::BT709
+        );
+        // SAFETY: Core Video's constant value.
+        let bt601 = unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 };
+        let marked = coded_colours(Some(bt601)).expect("a decoded picture");
+        assert!(
+            matches!(marked.color_space(), Space::SMPTE170M | Space::BT470BG),
+            "{:?}",
+            marked.color_space()
+        );
     }
 }

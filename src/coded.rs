@@ -295,6 +295,16 @@ impl LowDelay {
             encoder.set_bit_rate(bits);
             encoder.set_max_b_frames(0);
             encoder.set_gop(rate.unsigned_abs());
+            // H.264 says its pictures' colours, BT.709's at video range,
+            // as [`Self::prepare`] makes them; a JPEG's are JFIF's.
+            if coding == Coding::H264 {
+                encoder.set_colorspace(ffmpeg::color::Space::BT709);
+                encoder.set_color_range(ffmpeg::color::Range::MPEG);
+                encoder.set_color_primaries(ffmpeg::color::Primaries::BT709);
+                encoder.set_color_transfer_characteristic(
+                    ffmpeg::color::TransferCharacteristic::BT709,
+                );
+            }
             let mut options = ffmpeg::Dictionary::new();
             match *name {
                 "libx264" => {
@@ -350,8 +360,9 @@ impl LowDelay {
     }
 
     /// Makes `frame` into the picture the encoder takes, [`Self::prepared`]:
-    /// scaled into its size, its shape kept, in its pixel format and, for
-    /// JPEG, BT.601's matrix.
+    /// scaled into its size, its shape kept, in its pixel format and its
+    /// colours: BT.601's matrix at full range for JPEG, as JFIF has it, and
+    /// BT.709's at video range for H.264, as its stream says.
     fn prepare(&mut self, frame: &ffmpeg::frame::Video) -> Option<()> {
         use ffmpeg::color::{Range, Space};
         use ffmpeg::format::Pixel;
@@ -378,14 +389,20 @@ impl LowDelay {
                 ffmpeg::software::scaling::Flags::BILINEAR,
             )
             .ok()?;
-            // JPEG's BT.601 from a camera's BT.709; others are taken as
-            // BT.601 already, as JPEG cameras give them.
-            if self.pixel == Pixel::YUVJ420P && shape.3 == Space::BT709 {
-                let full = shape.4 == Range::JPEG
-                    || matches!(shape.2, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
-                if !crate::ffi::bt709_to_jpeg(&mut scaler, full) {
-                    eprintln!("plaa: FFmpeg would not turn BT.709 into JPEG's BT.601");
-                }
+            // A picture not said to be BT.709 is taken as BT.601, as JPEG
+            // cameras give them.
+            let from = crate::ffi::Matrix {
+                bt709: shape.3 == Space::BT709,
+                full: shape.4 == Range::JPEG
+                    || matches!(shape.2, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P),
+            };
+            let jpeg = self.pixel == Pixel::YUVJ420P;
+            let to = crate::ffi::Matrix {
+                bt709: !jpeg,
+                full: jpeg,
+            };
+            if !crate::ffi::set_matrices(&mut scaler, from, to) {
+                eprintln!("plaa: FFmpeg would not turn {from:?} into {to:?}");
             }
             let (pixel, size) = (self.pixel, self.size);
             self.boxed = (place != (0, 0, size.0, size.1)).then(|| black(pixel, size));
@@ -428,6 +445,27 @@ impl LowDelay {
         }
         self.units()
     }
+}
+
+/// The first picture FFmpeg's H.264 decoder makes of `units`, Annex B
+/// access units, with the colours their stream says.
+#[cfg(test)]
+pub(crate) fn first_decoded(units: &[Vec<u8>]) -> Option<ffmpeg::frame::Video> {
+    crate::init();
+    let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264)?;
+    let mut decoder = ffmpeg::codec::Context::new_with_codec(codec)
+        .decoder()
+        .video()
+        .ok()?;
+    let mut picture = ffmpeg::frame::Video::empty();
+    for unit in units {
+        decoder.send_packet(&ffmpeg::Packet::copy(unit)).ok()?;
+        if decoder.receive_frame(&mut picture).is_ok() {
+            return Some(picture);
+        }
+    }
+    decoder.send_eof().ok()?;
+    decoder.receive_frame(&mut picture).ok().map(|()| picture)
 }
 
 /// A camera whose pictures plaa codes itself, with little delay, as
@@ -896,6 +934,45 @@ mod tests {
         assert!(luma.abs_diff(76) <= 3, "Y {luma}");
         assert!(blue.abs_diff(85) <= 3, "Cb {blue}");
         assert!(red >= 250, "Cr {red}");
+    }
+
+    #[test]
+    fn h264_coded_here_says_bt_709_and_is_made_so_from_a_jpeg_camera() {
+        use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic};
+        crate::init();
+        let mut coder = match LowDelay::open(Coding::H264, (1280, 720), 30, 4_000_000) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no H.264 encoder here to test with: {error}");
+                return;
+            }
+        };
+        // Pure red from a JPEG camera: BT.601 at full range, its matrix
+        // unsaid.
+        let mut red = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUVJ420P, 1280, 720);
+        for (plane, value) in [(0, 76), (1, 85), (2, 255)] {
+            red.data_mut(plane).fill(value);
+        }
+        coder.prepare(&red).expect("a picture");
+        // Pure red in BT.709 at video range is 63, 102, 240; BT.601's
+        // numbers at video range alone would give 81, 90, 240.
+        let (luma, blue, crimson) = sample(coder.prepared(), 640, 360);
+        assert!(luma.abs_diff(63) <= 3, "Y {luma}");
+        assert!(blue.abs_diff(102) <= 3, "Cb {blue}");
+        assert!(crimson.abs_diff(240) <= 3, "Cr {crimson}");
+        let mut units: Vec<Vec<u8>> = (0..3)
+            .flat_map(|_| coder.code(&red))
+            .map(|(unit, _)| unit)
+            .collect();
+        units.extend(coder.finish().into_iter().map(|(unit, _)| unit));
+        let picture = first_decoded(&units).expect("a decoded picture");
+        assert_eq!(picture.color_space(), Space::BT709);
+        assert_eq!(picture.color_range(), Range::MPEG);
+        assert_eq!(picture.color_primaries(), Primaries::BT709);
+        assert_eq!(
+            picture.color_transfer_characteristic(),
+            TransferCharacteristic::BT709
+        );
     }
 
     /// The segments of `jpeg` before its scan, each with its marker.

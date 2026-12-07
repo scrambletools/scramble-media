@@ -1069,21 +1069,39 @@ pub fn pixel_named(name: &str) -> Option<ffmpeg::format::Pixel> {
     (format != ffi::AVPixelFormat::AV_PIX_FMT_NONE).then(|| ffmpeg::format::Pixel::from(format))
 }
 
-/// Has `scaler` take pictures in BT.709's YCbCr matrix, at full range
-/// where `full` says, else video range, to JPEG's: BT.601 at full range, as
-/// JFIF has it. False where FFmpeg would not.
-pub fn bt709_to_jpeg(scaler: &mut ffmpeg::software::scaling::Context, full: bool) -> bool {
+/// A YCbCr matrix and range, as a scaler takes or makes pictures in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Matrix {
+    /// BT.709's matrix, else BT.601's.
+    pub bt709: bool,
+    /// Full range, else video range.
+    pub full: bool,
+}
+
+/// Has `scaler` take pictures in matrix `from` and make them in `to`. A
+/// picture in RGB takes no matrix, and is made in `to`'s. False where
+/// FFmpeg would not.
+pub fn set_matrices(
+    scaler: &mut ffmpeg::software::scaling::Context,
+    from: Matrix,
+    to: Matrix,
+) -> bool {
+    let table = |bt709: bool| {
+        if bt709 {
+            ffi::SWS_CS_ITU709
+        } else {
+            ffi::SWS_CS_ITU601
+        }
+    };
     // SAFETY: the scaler's own context, and FFmpeg's constant tables of
     // four coefficients, which it only reads.
     unsafe {
-        let from = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as _);
-        let to = ffi::sws_getCoefficients(ffi::SWS_CS_ITU601 as _);
         ffi::sws_setColorspaceDetails(
             scaler.as_mut_ptr(),
-            from,
-            i32::from(full),
-            to,
-            1,
+            ffi::sws_getCoefficients(table(from.bt709) as _),
+            i32::from(from.full),
+            ffi::sws_getCoefficients(table(to.bt709) as _),
+            i32::from(to.full),
             0,
             1 << 16,
             1 << 16,
