@@ -13,6 +13,7 @@ pub mod export;
 mod ffi;
 pub mod filter;
 pub mod frame;
+pub mod h264;
 pub mod info;
 mod inputs;
 mod lanes;

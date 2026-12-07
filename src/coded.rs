@@ -147,17 +147,18 @@ impl Drop for CodedCamera {
     }
 }
 
-/// The H.264 encoders tried for a camera that codes no pictures that can
-/// go out as they are, the quickest first: the Mac's own, then x264.
+/// The H.264 encoders tried for a camera whose own coding cannot go out
+/// as it is, the quickest first: the Mac's own, then x264.
 const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
     &["h264_videotoolbox", "libx264"]
 } else {
     &["libx264"]
 };
 
-/// H.264 coded with little delay, in Annex B: no B pictures, a key
-/// picture each second with its parameter sets before it, and pictures
-/// scaled to one size as they come.
+/// H.264 coded with little delay, in Annex B, as the Basic Video Profile
+/// has it: Constrained Baseline at level 4.0 or lower, so no B pictures,
+/// a key picture each second with its parameter sets before it, and
+/// pictures scaled to one size as they come.
 pub(crate) struct LowDelay {
     encoder: ffmpeg::encoder::Video,
     size: (u32, u32),
@@ -199,9 +200,12 @@ impl LowDelay {
             if *name == "libx264" {
                 options.set("preset", "veryfast");
                 options.set("tune", "zerolatency");
+                options.set("profile", "baseline");
+                options.set("level", "4.0");
                 options.set("x264-params", "repeat-headers=1:annexb=1:scenecut=0");
             } else {
                 options.set("realtime", "1");
+                options.set("profile", "constrained_baseline");
             }
             match encoder.open_as_with(codec, options) {
                 Ok(encoder) => {
@@ -655,6 +659,9 @@ mod tests {
             nal_types(first).contains(&7),
             "SPS before the first picture"
         );
+        // Constrained Baseline at level 4.0 or lower.
+        let sps = crate::h264::sps(first).expect("an SPS");
+        assert!(sps.basic_video(), "{sps:?}");
         // The next key picture, about a second on, has them again.
         let again = units
             .iter()

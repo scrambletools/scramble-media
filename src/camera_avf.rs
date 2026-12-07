@@ -49,7 +49,8 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-    kVTProfileLevel_H264_Main_AutoLevel, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
 use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
@@ -425,7 +426,8 @@ struct Out {
 }
 
 /// VideoToolbox coding a camera's pictures as H.264 with little delay: in
-/// real time, no pictures reordered, a key picture each second.
+/// real time, in the Constrained Baseline profile the Basic Video Profile
+/// has, so no pictures reordered, and a key picture each second.
 struct Coder {
     session: CFRetained<VTCompressionSession>,
     /// What the session's callback was given, released once it is gone.
@@ -496,7 +498,8 @@ impl Coder {
                 );
                 coder.set(
                     kVTCompressionPropertyKey_ProfileLevel,
-                    &*(kVTProfileLevel_H264_Main_AutoLevel as *const CFString).cast::<NSString>(),
+                    &*(kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel as *const CFString)
+                        .cast::<NSString>(),
                 );
                 let rate = NSNumber::numberWithUnsignedInt(rate);
                 coder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, &rate);
@@ -737,5 +740,54 @@ impl Drop for Encoding {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_core_media::kCMTimeInvalid;
+    use objc2_core_video::CVPixelBufferCreate;
+
+    use super::*;
+
+    #[test]
+    fn a_call_is_coded_in_constrained_baseline() {
+        let units = Arc::new(Mutex::new(Vec::new()));
+        let kept = units.clone();
+        let out = Arc::new(Out {
+            picture: Mutex::new(Box::new(move |unit, _| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(unit);
+            })),
+            base: Instant::now(),
+        });
+        let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no VideoToolbox H.264 here to test with: {error}");
+                return;
+            }
+        };
+        for _ in 0..5 {
+            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
+            // SAFETY: an NV12 buffer of the session's size, made here and
+            // released as it drops.
+            let pixels = unsafe {
+                let status =
+                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
+                assert_eq!(status, 0);
+                CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"))
+            };
+            coder.code(&pixels, Instant::now());
+        }
+        // SAFETY: the session lives until the coder drops.
+        unsafe {
+            coder.session.complete_frames(kCMTimeInvalid);
+        }
+        let units = units.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = units.first().expect("a coded picture");
+        let sps = crate::h264::sps(first).expect("an SPS before the first picture");
+        assert!(sps.basic_video(), "{sps:?}");
     }
 }
