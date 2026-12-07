@@ -1069,6 +1069,28 @@ pub fn pixel_named(name: &str) -> Option<ffmpeg::format::Pixel> {
     (format != ffi::AVPixelFormat::AV_PIX_FMT_NONE).then(|| ffmpeg::format::Pixel::from(format))
 }
 
+/// Has `scaler` take pictures in BT.709's YCbCr matrix, at full range
+/// where `full` says, else video range, to JPEG's: BT.601 at full range, as
+/// JFIF has it. False where FFmpeg would not.
+pub fn bt709_to_jpeg(scaler: &mut ffmpeg::software::scaling::Context, full: bool) -> bool {
+    // SAFETY: the scaler's own context, and FFmpeg's constant tables of
+    // four coefficients, which it only reads.
+    unsafe {
+        let from = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as _);
+        let to = ffi::sws_getCoefficients(ffi::SWS_CS_ITU601 as _);
+        ffi::sws_setColorspaceDetails(
+            scaler.as_mut_ptr(),
+            from,
+            i32::from(full),
+            to,
+            1,
+            0,
+            1 << 16,
+            1 << 16,
+        ) >= 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

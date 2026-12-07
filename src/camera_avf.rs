@@ -54,6 +54,7 @@ use objc2_video_toolbox::{
 };
 
 use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
+use crate::coded::{Coding, LowDelay};
 use crate::frame::VideoFrame;
 
 /// macOS's NV12, video range, as cameras give it.
@@ -664,8 +665,16 @@ unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
     }
 }
 
-/// A camera coded as H.264 by VideoToolbox, as its pictures come: for a
-/// call, with no FFmpeg between them. Dropping it stops both.
+/// FFmpeg's JPEG coding of a camera's pictures, on the session's queue.
+struct Jpegs(LowDelay);
+
+// SAFETY: FFmpeg's encoder and scaler may be used on any thread, one at a
+// time, as the mutex holding them sees to.
+unsafe impl Send for Jpegs {}
+
+/// A camera coded as its pictures come, for a call: as H.264 by
+/// VideoToolbox, with no FFmpeg between them, or as MJPEG by FFmpeg.
+/// Dropping it stops both.
 pub(crate) struct Encoding {
     _session: Option<Session>,
     coder: Arc<Mutex<Option<Coder>>>,
@@ -673,12 +682,14 @@ pub(crate) struct Encoding {
 
 impl Encoding {
     /// Opens `camera` at most `size` big, at most `rate` pictures a
-    /// second, coded at about `bits` a second, handing `picture` each
-    /// access unit in Annex B with when its picture was taken, and
-    /// `shown`, if any, each picture as it comes, for this side's own. The
-    /// coder opens with the first picture, at its size.
+    /// second, coded in `coding` at about `bits` a second, handing
+    /// `picture` each access unit in Annex B or each JPEG with when its
+    /// picture was taken, and `shown`, if any, each picture as it comes,
+    /// for this side's own. The H.264 coder opens with the first picture,
+    /// at its size; JPEGs are `size` big.
     pub(crate) fn open(
         camera: &Camera,
+        coding: Coding,
         size: (u32, u32),
         rate: u32,
         bits: usize,
@@ -692,6 +703,7 @@ impl Encoding {
         let coder: Arc<Mutex<Option<Coder>>> = Arc::new(Mutex::new(None));
         let failed = Arc::new(Mutex::new(false));
         let shown = shown.map(Mutex::new);
+        let jpegs: Mutex<Option<Jpegs>> = Mutex::new(None);
         let take: Take = {
             let coder = coder.clone();
             Box::new(move |pixels: &CVPixelBuffer, at: Instant| {
@@ -699,6 +711,35 @@ impl Encoding {
                     && let Some(frame) = ready_frame(pixels)
                 {
                     (shown.lock().unwrap_or_else(PoisonError::into_inner))(frame);
+                }
+                if coding == Coding::Mjpeg {
+                    let Some(mut frame) = nv12_frame(pixels) else {
+                        return;
+                    };
+                    // Its matrix, which the JPEGs' BT.601 is made from.
+                    frame.set_color_space(matrix_of(pixels));
+                    frame.set_color_range(ffmpeg::color::Range::MPEG);
+                    let mut jpegs = jpegs.lock().unwrap_or_else(PoisonError::into_inner);
+                    if jpegs.is_none() {
+                        let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *failed {
+                            return;
+                        }
+                        match LowDelay::open(Coding::Mjpeg, size, rate, bits) {
+                            Ok(opened) => *jpegs = Some(Jpegs(opened)),
+                            Err(error) => {
+                                eprintln!("plaa: {error}");
+                                *failed = true;
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(Jpegs(coder)) = jpegs.as_mut() {
+                        for (jpeg, _) in coder.code(&frame) {
+                            (out.picture.lock().unwrap_or_else(PoisonError::into_inner))(jpeg, at);
+                        }
+                    }
+                    return;
                 }
                 let mut coder = coder.lock().unwrap_or_else(PoisonError::into_inner);
                 if coder.is_none() {

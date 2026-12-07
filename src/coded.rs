@@ -155,30 +155,130 @@ const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
     &["libx264"]
 };
 
-/// H.264 coded with little delay, in Annex B, as the Basic Video Profile
-/// has it: Constrained Baseline at level 4.0 or lower, so no B pictures,
-/// a key picture each second with its parameter sets before it, and
-/// pictures scaled to one size as they come.
+/// Pictures coded with little delay as the Basic Video Profile has them,
+/// each scaled to one size as it comes, its shape kept, with black bars
+/// at the sides or above and below where its shape is another: H.264 in
+/// Annex B, Constrained Baseline at level 4.0 or lower, so no B pictures,
+/// with a key picture each second and its parameter sets before it; or
+/// MJPEG, baseline JPEGs in 4:2:0, in BT.601 at full range as JFIF has
+/// it, with JPEG's suggested Huffman tables, as RFC 2435 carries them.
 pub(crate) struct LowDelay {
     encoder: ffmpeg::encoder::Video,
     size: (u32, u32),
-    scaler: Option<(
-        (u32, u32, ffmpeg::format::Pixel),
-        ffmpeg::software::scaling::Context,
-    )>,
+    /// The pixel format the encoder takes, which pictures are scaled to.
+    pixel: ffmpeg::format::Pixel,
+    /// The scaler for pictures of a shape, and where in the size they go.
+    scaler: Option<(Shape, Place, ffmpeg::software::scaling::Context)>,
     scaled: ffmpeg::frame::Video,
+    /// The whole picture, black bars and all, where the scaled picture
+    /// does not fill it.
+    boxed: Option<ffmpeg::frame::Video>,
     packet: ffmpeg::Packet,
     count: i64,
 }
 
+/// A picture's size, pixel format, YCbCr matrix and range.
+type Shape = (
+    u32,
+    u32,
+    ffmpeg::format::Pixel,
+    ffmpeg::color::Space,
+    ffmpeg::color::Range,
+);
+
+/// Where a picture goes in a larger one: left, top, width and height.
+type Place = (u32, u32, u32, u32);
+
+/// Where a picture `shape` big goes in one `size` big: as large as fits,
+/// its shape kept, in the middle, with bars at the sides or above and
+/// below. One within a hundredth of the size's shape fills it. Every
+/// edge is on an even pixel, as 4:2:0's colour has them.
+fn fitted(shape: (u32, u32), size: (u32, u32)) -> Place {
+    let (width, height) = (u64::from(shape.0.max(1)), u64::from(shape.1.max(1)));
+    let (most_width, most_height) = (u64::from(size.0), u64::from(size.1));
+    let even = |value: u64| u32::try_from(value & !1).unwrap_or(0).max(2);
+    let (fit_width, fit_height) = if width * most_height < most_width * height {
+        // Narrower: bars at the sides.
+        ((most_height * width + height / 2) / height, most_height)
+    } else {
+        // Wider: bars above and below.
+        (most_width, (most_width * height + width / 2) / width)
+    };
+    if fit_width * 100 >= most_width * 99 && fit_height * 100 >= most_height * 99 {
+        return (0, 0, size.0, size.1);
+    }
+    let (fit_width, fit_height) = (even(fit_width), even(fit_height));
+    let left = (size.0.saturating_sub(fit_width) / 2) & !1;
+    let top = (size.1.saturating_sub(fit_height) / 2) & !1;
+    (left, top, fit_width, fit_height)
+}
+
+/// A black picture `size` big in `pixel`, 4:2:0: black at video range,
+/// or at full range for the JPEG formats.
+fn black(pixel: ffmpeg::format::Pixel, size: (u32, u32)) -> ffmpeg::frame::Video {
+    let mut frame = ffmpeg::frame::Video::new(pixel, size.0, size.1);
+    let luma = if pixel == ffmpeg::format::Pixel::YUVJ420P {
+        0
+    } else {
+        16
+    };
+    for plane in 0..3 {
+        frame
+            .data_mut(plane)
+            .fill(if plane == 0 { luma } else { 128 });
+    }
+    frame
+}
+
+/// Copies `picture`, 4:2:0, into `into` with its top left at `left`,
+/// `top`, both even.
+fn place_into(
+    picture: &ffmpeg::frame::Video,
+    into: &mut ffmpeg::frame::Video,
+    left: u32,
+    top: u32,
+) {
+    for plane in 0..3 {
+        let shift = u32::from(plane > 0);
+        let (left, top) = ((left >> shift) as usize, (top >> shift) as usize);
+        let (width, height) = (
+            picture.plane_width(plane) as usize,
+            picture.plane_height(plane) as usize,
+        );
+        let (from_stride, to_stride) = (picture.stride(plane), into.stride(plane));
+        let from = picture.data(plane);
+        let to = into.data_mut(plane);
+        for row in 0..height {
+            let at = (top + row) * to_stride + left;
+            let (Some(to), Some(from)) = (
+                to.get_mut(at..at + width),
+                from.get(row * from_stride..row * from_stride + width),
+            ) else {
+                break;
+            };
+            to.copy_from_slice(from);
+        }
+    }
+}
+
 impl LowDelay {
-    /// Opens the first encoder that opens, for pictures `size` big at
-    /// `rate` a second and `bits` a second.
-    pub(crate) fn open(size: (u32, u32), rate: u32, bits: usize) -> Result<Self, String> {
+    /// Opens the first encoder of `coding` that opens, for pictures `size`
+    /// big at `rate` a second and `bits` a second.
+    pub(crate) fn open(
+        coding: Coding,
+        size: (u32, u32),
+        rate: u32,
+        bits: usize,
+    ) -> Result<Self, String> {
         crate::init();
         let rate = i32::try_from(rate.max(1)).unwrap_or(30);
-        let mut last = "this FFmpeg has no H.264 encoder".to_owned();
-        for name in LOW_DELAY_ENCODERS {
+        let (names, pixel) = match coding {
+            Coding::H264 => (LOW_DELAY_ENCODERS, ffmpeg::format::Pixel::YUV420P),
+            // JFIF's full range, which JPEG decoders take.
+            Coding::Mjpeg => (&["mjpeg"][..], ffmpeg::format::Pixel::YUVJ420P),
+        };
+        let mut last = format!("this FFmpeg has no {coding:?} encoder");
+        for name in names {
             let Some(codec) = ffmpeg::encoder::find_by_name(name) else {
                 continue;
             };
@@ -188,32 +288,42 @@ impl LowDelay {
                 .map_err(|error| error.to_string())?;
             encoder.set_width(size.0);
             encoder.set_height(size.1);
-            encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+            encoder.set_format(pixel);
             encoder.set_time_base(ffmpeg::Rational::new(1, rate));
             encoder.set_frame_rate(Some(ffmpeg::Rational::new(rate, 1)));
             encoder.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
             encoder.set_bit_rate(bits);
-            encoder.set_max_bit_rate(bits);
             encoder.set_max_b_frames(0);
             encoder.set_gop(rate.unsigned_abs());
             let mut options = ffmpeg::Dictionary::new();
-            if *name == "libx264" {
-                options.set("preset", "veryfast");
-                options.set("tune", "zerolatency");
-                options.set("profile", "baseline");
-                options.set("level", "4.0");
-                options.set("x264-params", "repeat-headers=1:annexb=1:scenecut=0");
-            } else {
-                options.set("realtime", "1");
-                options.set("profile", "constrained_baseline");
+            match *name {
+                "libx264" => {
+                    encoder.set_max_bit_rate(bits);
+                    options.set("preset", "veryfast");
+                    options.set("tune", "zerolatency");
+                    options.set("profile", "baseline");
+                    options.set("level", "4.0");
+                    options.set("x264-params", "repeat-headers=1:annexb=1:scenecut=0");
+                }
+                "h264_videotoolbox" => {
+                    encoder.set_max_bit_rate(bits);
+                    options.set("realtime", "1");
+                    options.set("profile", "constrained_baseline");
+                }
+                // JPEG's suggested tables, which a listener puts back, not
+                // tables of its own; FFmpeg's JPEG encoder wants no most
+                // bits a second without a buffer to keep to it.
+                _ => options.set("huffman", "default"),
             }
             match encoder.open_as_with(codec, options) {
                 Ok(encoder) => {
                     return Ok(Self {
                         encoder,
                         size,
+                        pixel,
                         scaler: None,
                         scaled: ffmpeg::frame::Video::empty(),
+                        boxed: None,
                         packet: ffmpeg::Packet::empty(),
                         count: 0,
                     });
@@ -227,38 +337,73 @@ impl LowDelay {
     /// Codes `frame`, giving the access units it made, each with whether
     /// it holds a key picture.
     pub(crate) fn code(&mut self, frame: &ffmpeg::frame::Video) -> Vec<(Vec<u8>, bool)> {
-        let shape = (frame.width(), frame.height(), frame.format());
-        if self
-            .scaler
-            .as_ref()
-            .is_none_or(|(built, _)| *built != shape)
-        {
-            let Ok(scaler) = ffmpeg::software::scaling::Context::get(
-                shape.2,
-                shape.0,
-                shape.1,
-                ffmpeg::format::Pixel::YUV420P,
-                self.size.0,
-                self.size.1,
-                ffmpeg::software::scaling::Flags::BILINEAR,
-            ) else {
-                return Vec::new();
-            };
-            self.scaler = Some((shape, scaler));
-            self.scaled = ffmpeg::frame::Video::empty();
-        }
-        let Some((_, scaler)) = &mut self.scaler else {
-            return Vec::new();
-        };
-        if scaler.run(frame, &mut self.scaled).is_err() {
+        if self.prepare(frame).is_none() {
             return Vec::new();
         }
-        self.scaled.set_pts(Some(self.count));
+        let picture = self.boxed.as_mut().unwrap_or(&mut self.scaled);
+        picture.set_pts(Some(self.count));
         self.count += 1;
-        if self.encoder.send_frame(&self.scaled).is_err() {
+        if self.encoder.send_frame(picture).is_err() {
             return Vec::new();
         }
         self.units()
+    }
+
+    /// Makes `frame` into the picture the encoder takes, [`Self::prepared`]:
+    /// scaled into its size, its shape kept, in its pixel format and, for
+    /// JPEG, BT.601's matrix.
+    fn prepare(&mut self, frame: &ffmpeg::frame::Video) -> Option<()> {
+        use ffmpeg::color::{Range, Space};
+        use ffmpeg::format::Pixel;
+        let shape = (
+            frame.width(),
+            frame.height(),
+            frame.format(),
+            frame.color_space(),
+            frame.color_range(),
+        );
+        if self
+            .scaler
+            .as_ref()
+            .is_none_or(|(built, ..)| *built != shape)
+        {
+            let place = fitted((shape.0, shape.1), self.size);
+            let mut scaler = ffmpeg::software::scaling::Context::get(
+                shape.2,
+                shape.0,
+                shape.1,
+                self.pixel,
+                place.2,
+                place.3,
+                ffmpeg::software::scaling::Flags::BILINEAR,
+            )
+            .ok()?;
+            // JPEG's BT.601 from a camera's BT.709; others are taken as
+            // BT.601 already, as JPEG cameras give them.
+            if self.pixel == Pixel::YUVJ420P && shape.3 == Space::BT709 {
+                let full = shape.4 == Range::JPEG
+                    || matches!(shape.2, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
+                if !crate::ffi::bt709_to_jpeg(&mut scaler, full) {
+                    eprintln!("plaa: FFmpeg would not turn BT.709 into JPEG's BT.601");
+                }
+            }
+            let (pixel, size) = (self.pixel, self.size);
+            self.boxed = (place != (0, 0, size.0, size.1)).then(|| black(pixel, size));
+            self.scaler = Some((shape, place, scaler));
+            self.scaled = ffmpeg::frame::Video::empty();
+        }
+        let (_, place, scaler) = self.scaler.as_mut()?;
+        scaler.run(frame, &mut self.scaled).ok()?;
+        if let Some(boxed) = &mut self.boxed {
+            place_into(&self.scaled, boxed, place.0, place.1);
+        }
+        Some(())
+    }
+
+    /// The picture last made for the encoder.
+    #[cfg(test)]
+    fn prepared(&self) -> &ffmpeg::frame::Video {
+        self.boxed.as_ref().unwrap_or(&self.scaled)
     }
 
     /// The access units the encoder has ready, each with whether it holds
@@ -285,10 +430,10 @@ impl LowDelay {
     }
 }
 
-/// A camera whose pictures plaa codes as H.264 itself, with little delay,
-/// for one that codes none that can go out as they are: on a Mac through
-/// AVFoundation and VideoToolbox, with no FFmpeg between them, else
-/// through FFmpeg's input and encoder.
+/// A camera whose pictures plaa codes itself, with little delay, as
+/// H.264 or MJPEG, for one whose own coding cannot go out as it is: on a
+/// Mac through AVFoundation, H.264 by VideoToolbox with no FFmpeg between
+/// them, else through FFmpeg's input and encoders.
 pub struct EncodedCamera {
     capture: Option<Capture>,
     frames: Option<Arc<crate::capture::Frames>>,
@@ -299,17 +444,19 @@ pub struct EncodedCamera {
 }
 
 impl EncodedCamera {
-    /// Opens `camera`, handing `picture` each H.264 access unit in Annex
-    /// B of its pictures scaled to `size`, at most `rate` a second at
-    /// about `bits` a second, with when the picture was taken.
+    /// Opens `camera`, handing `picture` each of its pictures coded in
+    /// `coding`, an H.264 access unit in Annex B or a whole JPEG, scaled to
+    /// `size`, at most `rate` a second at about `bits` a second, with when
+    /// the picture was taken.
     pub fn open(
         camera: &Camera,
+        coding: Coding,
         size: (u32, u32),
         rate: u32,
         bits: usize,
         picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
     ) -> Result<Self, String> {
-        Self::open_with(camera, size, rate, bits, picture, None)
+        Self::open_with(camera, coding, size, rate, bits, picture, None)
     }
 
     /// As `open`, also handing `shown` each picture as the camera gives
@@ -317,18 +464,28 @@ impl EncodedCamera {
     /// AVFoundation; elsewhere `shown` is never called.
     pub fn open_showing(
         camera: &Camera,
+        coding: Coding,
         size: (u32, u32),
         rate: u32,
         bits: usize,
         picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
         shown: impl FnMut(crate::VideoFrame) + Send + 'static,
     ) -> Result<Self, String> {
-        Self::open_with(camera, size, rate, bits, picture, Some(Box::new(shown)))
+        Self::open_with(
+            camera,
+            coding,
+            size,
+            rate,
+            bits,
+            picture,
+            Some(Box::new(shown)),
+        )
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn open_with(
         camera: &Camera,
+        coding: Coding,
         size: (u32, u32),
         rate: u32,
         bits: usize,
@@ -340,6 +497,7 @@ impl EncodedCamera {
         if camera.input == "avfoundation" {
             match crate::capture::camera_avf::Encoding::open(
                 camera,
+                coding,
                 size,
                 rate,
                 bits,
@@ -369,7 +527,7 @@ impl EncodedCamera {
             std::thread::Builder::new()
                 .name("plaa-camera-coding".into())
                 .spawn(move || {
-                    let mut coder = match LowDelay::open(size, rate, bits) {
+                    let mut coder = match LowDelay::open(coding, size, rate, bits) {
                         Ok(coder) => {
                             let _ = ready.send(Ok(()));
                             coder
@@ -632,7 +790,7 @@ mod tests {
     #[test]
     fn a_camera_coded_here_starts_with_a_key_and_its_parameter_sets() {
         crate::init();
-        let mut coder = match LowDelay::open((320, 240), 30, 1_000_000) {
+        let mut coder = match LowDelay::open(Coding::H264, (320, 240), 30, 1_000_000) {
             Ok(coder) => coder,
             Err(error) => {
                 eprintln!("no H.264 encoder here to test with: {error}");
@@ -669,5 +827,147 @@ mod tests {
             .find(|(_, key)| *key)
             .expect("a second key picture");
         assert!(nal_types(&again.0).contains(&7));
+    }
+
+    #[test]
+    fn pictures_of_another_shape_keep_it_between_black_bars() {
+        // 4:3 in 720p: bars at the sides.
+        assert_eq!(fitted((640, 480), (1280, 720)), (160, 0, 960, 720));
+        // 16:9 at any size fills it.
+        assert_eq!(fitted((1920, 1080), (1280, 720)), (0, 0, 1280, 720));
+        // Within a hundredth of it too: 1920x1088 as H.264 codes 1080p.
+        assert_eq!(fitted((1920, 1088), (1280, 720)), (0, 0, 1280, 720));
+        // Wider: bars above and below.
+        assert_eq!(fitted((2560, 1080), (1280, 720)), (0, 90, 1280, 540));
+        // Edges on even pixels.
+        let (left, top, width, height) = fitted((1000, 1000), (1280, 720));
+        assert_eq!((left % 2, top % 2, width % 2, height % 2), (0, 0, 0, 0));
+        assert_eq!((left, width, height), (280, 720, 720));
+    }
+
+    /// The Y, Cb and Cr of `frame`'s plane samples at `x`, `y`, 4:2:0.
+    fn sample(frame: &ffmpeg::frame::Video, x: usize, y: usize) -> (u8, u8, u8) {
+        let at = |plane: usize, x: usize, y: usize| frame.data(plane)[y * frame.stride(plane) + x];
+        (at(0, x, y), at(1, x / 2, y / 2), at(2, x / 2, y / 2))
+    }
+
+    #[test]
+    fn a_4_3_camera_goes_into_720p_between_bars_at_the_sides() {
+        crate::init();
+        let Ok(mut coder) = LowDelay::open(Coding::Mjpeg, (1280, 720), 30, 20_000_000) else {
+            eprintln!("no JPEG encoder here to test with");
+            return;
+        };
+        coder.prepare(&grey(640, 480, 200)).expect("a picture");
+        let picture = coder.prepared();
+        assert_eq!((picture.width(), picture.height()), (1280, 720));
+        // Black at full range in the bars, the picture between them.
+        assert_eq!(sample(picture, 40, 360), (0, 128, 128));
+        assert_eq!(sample(picture, 1240, 360), (0, 128, 128));
+        let (luma, blue, red) = sample(picture, 640, 360);
+        assert!(luma > 200 && (126..=130).contains(&blue) && (126..=130).contains(&red));
+        // H.264 has video range's black.
+        let Ok(mut coder) = LowDelay::open(Coding::H264, (1280, 720), 30, 4_000_000) else {
+            return;
+        };
+        coder.prepare(&grey(640, 480, 200)).expect("a picture");
+        assert_eq!(sample(coder.prepared(), 40, 360), (16, 128, 128));
+    }
+
+    #[test]
+    fn jpegs_are_bt_601_from_a_bt_709_camera() {
+        crate::init();
+        let Ok(mut coder) = LowDelay::open(Coding::Mjpeg, (1280, 720), 30, 20_000_000) else {
+            eprintln!("no JPEG encoder here to test with");
+            return;
+        };
+        // Pure red, as BT.709 at video range has it, and as a camera
+        // marks it.
+        let mut red = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 1280, 720);
+        for (plane, value) in [(0, 63), (1, 102), (2, 240)] {
+            red.data_mut(plane).fill(value);
+        }
+        red.set_color_space(ffmpeg::color::Space::BT709);
+        red.set_color_range(ffmpeg::color::Range::MPEG);
+        coder.prepare(&red).expect("a picture");
+        // Pure red in JPEG's BT.601 at full range is 76, 85, 255; BT.709's
+        // numbers at full range alone would give 55, 98, 255.
+        let (luma, blue, red) = sample(coder.prepared(), 640, 360);
+        assert!(luma.abs_diff(76) <= 3, "Y {luma}");
+        assert!(blue.abs_diff(85) <= 3, "Cb {blue}");
+        assert!(red >= 250, "Cr {red}");
+    }
+
+    /// The segments of `jpeg` before its scan, each with its marker.
+    fn segments(jpeg: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut segments = Vec::new();
+        let mut at = 2;
+        while at + 4 <= jpeg.len() && jpeg[at] == 0xff {
+            let marker = jpeg[at + 1];
+            let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+            let Some(body) = jpeg.get(at + 4..at + 2 + length) else {
+                break;
+            };
+            segments.push((marker, body));
+            if marker == 0xda {
+                break;
+            }
+            at += 2 + length;
+        }
+        segments
+    }
+
+    #[test]
+    fn jpegs_coded_here_are_what_rfc_2435_carries() {
+        crate::init();
+        let mut coder = match LowDelay::open(Coding::Mjpeg, (1280, 720), 30, 20_000_000) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no JPEG encoder here to test with: {error}");
+                return;
+            }
+        };
+        let jpegs: Vec<(Vec<u8>, bool)> = (0..3)
+            .flat_map(|count| coder.code(&grey(640, 480, 60 + count * 40)))
+            .collect();
+        // Each picture comes out at once, whole and on its own.
+        assert_eq!(jpegs.len(), 3);
+        for (jpeg, key) in &jpegs {
+            assert!(key);
+            assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+            let segments = segments(jpeg);
+            // Baseline, 1280x720, Y two by two and Cb and Cr one by one:
+            // RFC 2435's type 1.
+            let (_, frame) = segments
+                .iter()
+                .find(|(marker, _)| *marker == 0xc0)
+                .expect("a baseline frame header");
+            assert_eq!(&frame[..6], &[8, 0x02, 0xd0, 0x05, 0x00, 3]);
+            assert_eq!((frame[7], frame[10], frame[13]), (0x22, 0x11, 0x11));
+            // No restart markers, which only types 64 and 65 have.
+            assert!(segments.iter().all(|(marker, _)| *marker != 0xdd));
+            // JPEG's suggested Huffman tables (ITU-T T.81 Annex K.3), as
+            // the counts of their codes of each length say.
+            let mut counts: Vec<(u8, [u8; 16])> = Vec::new();
+            for &(_, mut body) in segments.iter().filter(|(marker, _)| *marker == 0xc4) {
+                while body.len() >= 17 {
+                    let mut lengths = [0u8; 16];
+                    lengths.copy_from_slice(&body[1..17]);
+                    let values: usize = lengths.iter().map(|&count| usize::from(count)).sum();
+                    counts.push((body[0], lengths));
+                    body = &body[(17 + values).min(body.len())..];
+                }
+            }
+            counts.sort();
+            assert_eq!(
+                counts,
+                [
+                    (0x00, [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+                    (0x01, [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]),
+                    (0x10, [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]),
+                    (0x11, [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]),
+                ]
+            );
+        }
     }
 }
