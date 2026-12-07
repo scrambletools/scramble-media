@@ -480,6 +480,11 @@ impl Player {
     /// thread.
     pub fn open(source: Source, options: Options, events: impl Fn(Event) + Send + 'static) -> Self {
         crate::init();
+        // A live source of pictures alone is live from the start: were it
+        // marked so only as its reader begins, the window asking for a
+        // picture just then would have the clock wait for pictures, as a
+        // file's does, and nothing would end the wait.
+        let live = source.is_live() && options.live.is_none() && options.live_video.is_some();
         let shared = Arc::new(Shared {
             clock: Arc::new(Clock::new()),
             video: Mutex::new(frame::Queue::default()),
@@ -506,7 +511,10 @@ impl Player {
                 Source::File(path) => Some(path.clone()),
                 _ => None,
             },
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                live,
+                ..State::default()
+            }),
             wake: options.live_wake.clone(),
         });
         let (commands, receiver) = mpsc::channel();
@@ -2522,6 +2530,30 @@ mod tests {
             Ok(frame) => frame,
             Err(_) => panic!("NV12 is read as it is"),
         }
+    }
+
+    #[test]
+    fn a_live_source_of_pictures_is_live_as_it_opens() {
+        let (_sent, pictures) = mpsc::sync_channel::<LiveItem>(1);
+        let options = Options {
+            live_video: Some(LiveVideo::new(Box::new(move |timeout| {
+                pictures.recv_timeout(timeout).ok()
+            }))),
+            ..Options::default()
+        };
+        let player = Player::open(
+            Source::Live {
+                id: "own".into(),
+                name: "Own".into(),
+            },
+            options,
+            |_| {},
+        );
+        // Before its reader has begun, a look for a picture leaves the
+        // clock to run.
+        assert!(player.shared.state().live);
+        assert!(player.picture().is_none());
+        assert!(player.shared.clock.waited().is_none());
     }
 
     #[test]
