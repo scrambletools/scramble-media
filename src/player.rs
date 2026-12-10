@@ -1546,12 +1546,11 @@ fn read(
             .ab_loop
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Playing on past the end, not a seek past it.
+        // A handle dragged onto the end is not playing past it.
         if let Some((from, to)) = between
             && info.seekable
-            && played < to
-            && now >= to
-            && now - played < 0.5
+            && scrub.is_none()
+            && played_past(to, played, now)
         {
             seek(
                 &mut inputs,
@@ -2336,6 +2335,11 @@ fn check_ended(shared: &Shared) -> bool {
     false
 }
 
+/// Whether playback went from `played` on past `to`, not a seek past it.
+fn played_past(to: f64, played: f64, now: f64) -> bool {
+    played <= to && now >= to && now > played && now - played < 0.5
+}
+
 /// Moves the reader and every decoder to `position`, seconds from the
 /// start of the file, or of the edit playing.
 fn seek(
@@ -2530,6 +2534,18 @@ mod tests {
             Ok(frame) => frame,
             Err(_) => panic!("NV12 is read as it is"),
         }
+    }
+
+    #[test]
+    fn a_loop_starts_again_only_once_playback_runs_past_its_end() {
+        assert!(played_past(10.0, 9.98, 10.01));
+        assert!(
+            played_past(10.0, 10.0, 10.02),
+            "from a handle let go on the end"
+        );
+        assert!(!played_past(10.0, 10.0, 10.0), "held on the end");
+        assert!(!played_past(10.0, 4.0, 12.0), "a seek past the end");
+        assert!(!played_past(10.0, 10.5, 10.52), "already past the end");
     }
 
     #[test]
