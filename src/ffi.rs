@@ -30,10 +30,19 @@ const DEVICES: &[ffi::AVHWDeviceType] = {
     }
 };
 
+/// Held while a graphics card's driver may start, one start at a time: CUDA loads libraries while it holds a lock of its own, and NVIDIA's VAAPI driver starts CUDA as it loads, so two starting at once on two threads can wait on each other for ever.
+pub(crate) fn driver_starting() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Sets `context` up to decode on the graphics card, before it is opened.
 /// Returns the device's name, or `None` when no device opens for this
 /// codec, which leaves the context decoding on the processor.
 pub fn attach_hardware(context: &mut ffmpeg::codec::Context) -> Option<&'static str> {
+    let _starting = driver_starting();
     // SAFETY: `context` owns a valid AVCodecContext that has not been
     // opened; the codec pointer FFmpeg returns is static, and each device
     // reference is either handed to the context or released.
@@ -795,6 +804,7 @@ impl HardwareFrames {
         if let Some(driver) = driver {
             options.set("driver", driver);
         }
+        let _starting = driver_starting();
         // SAFETY: each reference made is kept or released; the frames
         // context's data is an AVHWFramesContext, as FFmpeg documents;
         // the options are disowned to FFmpeg and freed after.

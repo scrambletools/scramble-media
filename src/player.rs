@@ -158,15 +158,32 @@ impl std::fmt::Debug for LiveWake {
 /// Where a live source's pictures come from, as a network video stream
 /// plaa watches: taken by the player that opens it, once.
 #[derive(Clone)]
-pub struct LiveVideo(Arc<Mutex<Option<LivePictures>>>);
+pub struct LiveVideo {
+    pictures: Arc<Mutex<Option<LivePictures>>>,
+    /// How its pictures are coded, when that is known before they come.
+    codec: Option<LiveCodec>,
+}
 
 impl LiveVideo {
     pub fn new(pictures: LivePictures) -> Self {
-        Self(Arc::new(Mutex::new(Some(pictures))))
+        Self {
+            pictures: Arc::new(Mutex::new(Some(pictures))),
+            codec: None,
+        }
+    }
+
+    /// Says the pictures come coded as `codec`, so the player opens their decoder as the source opens, before the first picture comes.
+    #[must_use]
+    pub fn coded_as(mut self, codec: LiveCodec) -> Self {
+        self.codec = Some(codec);
+        self
     }
 
     fn take(&self) -> Option<LivePictures> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -1244,16 +1261,25 @@ fn read_live_video(
     }
     shared.clock.anchor(0.0, opened);
     shared.clock.set_paused(options.paused);
-    let mut decoder: Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)> = None;
+    let failed = |error: &dyn std::fmt::Display| {
+        events(Event::Failed(format!("cannot decode the video: {error}")));
+    };
+    // The decoder starts opening now when the source says how its pictures are coded, so it is ready, or nearly, as the first comes.
+    let mut decoder = match video.codec {
+        Some(codec) => match LiveDecoder::open(codec, options.hardware, shared) {
+            Ok(opening) => Some(opening),
+            Err(error) => return failed(&error),
+        },
+        None => None,
+    };
     // How the pictures come, as the window was last told: coded, or ready
     // to show, with their size.
     let mut announced: Option<Option<LiveCodec>> = None;
     let mut ready_size = None;
     let mut need_key = true;
-    let stop = |decoder: &mut Option<(LiveCodec, Arc<PacketQueue>, JoinHandle<()>)>| {
-        if let Some((_, queue, thread)) = decoder.take() {
-            queue.close();
-            let _ = thread.join();
+    let stop = |decoder: &mut Option<LiveDecoder>| {
+        if let Some(decoder) = decoder.take() {
+            decoder.stop();
         }
     };
     let tell = |info: &Arc<MediaInfo>| {
@@ -1274,6 +1300,11 @@ fn read_live_video(
     while !shared.stopping() {
         // Nothing asked of the player changes what a live picture shows.
         for _ in commands.try_iter() {}
+        match decoder.as_mut().and_then(LiveDecoder::opened) {
+            Some(Ok(device)) => events(Event::Decoding(device)),
+            Some(Err(error)) => return failed(&error),
+            None => {}
+        }
         let picture = match pictures(LIVE_WAIT) {
             None => continue,
             Some(LiveItem::Coded(picture)) => picture,
@@ -1307,6 +1338,9 @@ fn read_live_video(
         };
         if shared.clock.paused() {
             need_key = true;
+            if let Some(decoder) = &mut decoder {
+                decoder.forget_waiting();
+            }
             continue;
         }
         if need_key && !picture.key {
@@ -1322,15 +1356,15 @@ fn read_live_video(
             };
             let info = live_info(source, picture.codec.id(), size);
             tell(&info);
-            stop(&mut decoder);
-            match decode::spawn_live_video(picture.codec.id(), options.hardware, shared.clone()) {
-                Ok(((queue, thread), device)) => {
-                    decoder = Some((picture.codec, queue, thread));
-                    events(Event::Decoding(device));
-                }
-                Err(error) => {
-                    events(Event::Failed(format!("cannot decode the video: {error}")));
-                    return;
+            // One already opening or open for this coding, as one opened with the source, goes on.
+            if decoder
+                .as_ref()
+                .is_none_or(|decoder| decoder.codec != picture.codec)
+            {
+                stop(&mut decoder);
+                match LiveDecoder::open(picture.codec, options.hardware, shared) {
+                    Ok(opening) => decoder = Some(opening),
+                    Err(error) => return failed(&error),
                 }
             }
             if announced.is_none() {
@@ -1338,7 +1372,7 @@ fn read_live_video(
             }
             announced = Some(Some(picture.codec));
         }
-        let Some((_, queue, _)) = &decoder else {
+        let Some(decoder) = &mut decoder else {
             continue;
         };
         keep_clock();
@@ -1356,9 +1390,86 @@ fn read_live_video(
         }
         shared.buffered.store(position.to_bits(), Ordering::Relaxed);
         let serial = shared.serial.load(Ordering::Relaxed);
-        queue.put(Item::Packet(serial, Span::WHOLE, packet));
+        decoder.put(Item::Packet(serial, Span::WHOLE, packet));
     }
     stop(&mut decoder);
+}
+
+/// What opening a live source's decoder gives: its packet queue and thread, and the graphics card API it decodes on.
+type LiveOpened = Result<(decode::Started, Option<&'static str>), ffmpeg::Error>;
+
+/// A live source's picture decoder, opened on a thread of its own, as opening one on a graphics card can take most of a second: the reader goes on taking pictures meanwhile and keeps them until it has opened.
+struct LiveDecoder {
+    codec: LiveCodec,
+    /// Its opening, until that has ended and been seen to.
+    opening: Option<JoinHandle<LiveOpened>>,
+    /// The packets that came while it opened, in order.
+    waiting: Vec<Item>,
+    /// Its packet queue and thread, once it has opened.
+    started: Option<decode::Started>,
+}
+
+impl LiveDecoder {
+    /// Starts opening a decoder for `codec`, on the graphics card if `hardware` and one opens.
+    fn open(codec: LiveCodec, hardware: bool, shared: &Arc<Shared>) -> std::io::Result<Self> {
+        let shared = shared.clone();
+        let opening = std::thread::Builder::new()
+            .name("plaa-video-open".into())
+            .spawn(move || decode::spawn_live_video(codec.id(), hardware, shared))?;
+        Ok(Self {
+            codec,
+            opening: Some(opening),
+            waiting: Vec::new(),
+            started: None,
+        })
+    }
+
+    /// Once its opening has ended, hands it the packets that waited and gives the graphics card API it decodes on, or why it could not open; nothing while it opens, or after.
+    fn opened(&mut self) -> Option<Result<Option<&'static str>, ffmpeg::Error>> {
+        if !self.opening.as_ref()?.is_finished() {
+            return None;
+        }
+        let opened = self.opening.take()?.join();
+        Some(
+            opened
+                .unwrap_or(Err(ffmpeg::Error::Bug))
+                .map(|((queue, thread), device)| {
+                    for item in self.waiting.drain(..) {
+                        queue.put(item);
+                    }
+                    self.started = Some((queue, thread));
+                    device
+                }),
+        )
+    }
+
+    /// Hands it `item`, or keeps that until it has opened.
+    fn put(&mut self, item: Item) {
+        match &self.started {
+            Some((queue, _)) => queue.put(item),
+            None => self.waiting.push(item),
+        }
+    }
+
+    /// Lets go of what waits for it to open, as a pause lets pictures go.
+    fn forget_waiting(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Stops it, waiting for it to open first if it is opening.
+    fn stop(mut self) {
+        if let Some(opening) = self.opening.take() {
+            self.started = opening
+                .join()
+                .ok()
+                .and_then(Result::ok)
+                .map(|(started, _)| started);
+        }
+        if let Some((queue, thread)) = self.started.take() {
+            queue.close();
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What a live source's window is told it shows: one video track of
@@ -2616,5 +2727,82 @@ mod tests {
             asked > Instant::now() + Duration::from_millis(50),
             "it waits to be woken rather than looking again soon"
         );
+    }
+
+    /// Coded live pictures show, their decoder opened as the source opens when it names their coding, else as the first comes, and those that come while it opens wait for it.
+    #[test]
+    fn coded_live_pictures_show_once_their_decoder_opens() {
+        crate::init();
+        let size = (320, 240);
+        let Ok(mut coder) =
+            crate::coded::LowDelay::open(crate::coded::Coding::Mjpeg, size, 30, 4_000_000)
+        else {
+            eprintln!("no JPEG encoder here to test with");
+            return;
+        };
+        let mut grey = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, size.0, size.1);
+        for plane in 0..3 {
+            grey.data_mut(plane)
+                .fill(if plane == 0 { 200 } else { 128 });
+        }
+        let coded: Vec<Vec<u8>> = (0..10)
+            .flat_map(|_| coder.code(&grey))
+            .map(|(data, _)| data)
+            .collect();
+        assert_eq!(coded.len(), 10, "each picture codes at once");
+        for named in [None, Some(LiveCodec::Mjpeg)] {
+            let (sent, pictures) = mpsc::sync_channel(coded.len());
+            let mut video =
+                LiveVideo::new(Box::new(move |timeout| pictures.recv_timeout(timeout).ok()));
+            if let Some(codec) = named {
+                video = video.coded_as(codec);
+            }
+            let decoding = Arc::new(Mutex::new(None));
+            let options = Options {
+                live_video: Some(video),
+                ..Options::default()
+            };
+            let player = Player::open(
+                Source::Live {
+                    id: "far".into(),
+                    name: "Far".into(),
+                },
+                options,
+                {
+                    let decoding = decoding.clone();
+                    move |event| {
+                        if let Event::Decoding(device) = event {
+                            *decoding.lock().unwrap() = Some(device);
+                        }
+                    }
+                },
+            );
+            // All at once, as a burst that comes while the decoder opens.
+            for data in &coded {
+                sent.send(LiveItem::Coded(LivePicture {
+                    codec: LiveCodec::Mjpeg,
+                    data: data.clone(),
+                    key: true,
+                    at: None,
+                }))
+                .expect("the player takes pictures");
+            }
+            let started = Instant::now();
+            let shown = loop {
+                if let Some(shown) = player.picture() {
+                    break shown;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "named {named:?}: no picture showed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!((shown.width, shown.height), size, "named {named:?}");
+            assert!(
+                decoding.lock().unwrap().is_some(),
+                "named {named:?}: the player said what it decodes on"
+            );
+        }
     }
 }

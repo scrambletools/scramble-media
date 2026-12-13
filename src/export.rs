@@ -480,7 +480,11 @@ pub(crate) fn open_video(
         encoder.set_bit_rate(bit_rate);
         encoder.set_max_bit_rate(bit_rate * 2);
     }
-    let encoder = encoder.open_as_with(codec, options).ok()?;
+    // A graphics card's encoder starts its driver as it opens.
+    let encoder = {
+        let _starting = ffi::driver_starting();
+        encoder.open_as_with(codec, options).ok()?
+    };
     Some(VideoEncoder {
         encoder,
         format: pixel,

@@ -475,7 +475,11 @@ fn open_ffmpeg(
         }
         _ => false,
     };
-    let encoder = encoder.open_as_with(codec, options).ok()?;
+    // NVENC starts CUDA as it opens.
+    let encoder = {
+        let _starting = crate::ffi::driver_starting();
+        encoder.open_as_with(codec, options).ok()?
+    };
     Some((
         Engine::Ffmpeg {
             encoder,
