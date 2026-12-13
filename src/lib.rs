@@ -5,6 +5,7 @@
 
 mod ass;
 pub mod audio;
+pub mod call;
 pub mod capture;
 pub mod clock;
 pub mod coded;

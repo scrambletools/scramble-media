@@ -22,6 +22,12 @@ ffmpeg-next = { version = "9", default-features = false, features = ["codec", "d
 cpal = { version = "0.18", features = ["pulseaudio"] }
 # Loads libass, which draws ASS subtitles, when the system has it.
 libloading = "0.9"
+# Codes a call's pictures through Cisco's OpenH264 library, which the
+# person downloads from Cisco and scramble-media loads as it runs.
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+# Takes the other side's voice out of what a call's microphone hears, and
+# the room's noise with it: WebRTC's sound processing, in Rust.
+sonora = "0.3"
 # Reads what yt-dlp says of a web page.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

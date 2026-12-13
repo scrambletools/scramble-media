@@ -772,19 +772,44 @@ impl HardwareFrames {
         height: u32,
         format: ffmpeg::format::Pixel,
     ) -> Option<Self> {
+        Self::vaapi_on(encoder, None, None, width, height, format)
+    }
+
+    /// As [`Self::vaapi`], on the render node `node`, such as
+    /// /dev/dri/renderD129, with libva's driver `driver`, such as
+    /// radeonsi, in place of the ones libva would pick.
+    pub fn vaapi_on(
+        encoder: &mut ffmpeg::codec::Context,
+        node: Option<&str>,
+        driver: Option<&str>,
+        width: u32,
+        height: u32,
+        format: ffmpeg::format::Pixel,
+    ) -> Option<Self> {
+        let node = match node.map(std::ffi::CString::new) {
+            Some(Ok(node)) => Some(node),
+            Some(Err(_)) => return None,
+            None => None,
+        };
+        let mut options = ffmpeg::Dictionary::new();
+        if let Some(driver) = driver {
+            options.set("driver", driver);
+        }
         // SAFETY: each reference made is kept or released; the frames
-        // context's data is an AVHWFramesContext, as FFmpeg documents.
+        // context's data is an AVHWFramesContext, as FFmpeg documents;
+        // the options are disowned to FFmpeg and freed after.
         unsafe {
             let mut device = std::ptr::null_mut();
-            if ffi::av_hwdevice_ctx_create(
+            let mut options = options.disown();
+            let created = ffi::av_hwdevice_ctx_create(
                 &mut device,
                 ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-                std::ptr::null(),
-                std::ptr::null_mut(),
+                node.as_ref().map_or(std::ptr::null(), |node| node.as_ptr()),
+                options,
                 0,
-            ) < 0
-                || device.is_null()
-            {
+            );
+            ffi::av_dict_free(&mut options);
+            if created < 0 || device.is_null() {
                 return None;
             }
             let mut frames = ffi::av_hwframe_ctx_alloc(device);
@@ -834,6 +859,32 @@ impl Drop for HardwareFrames {
             ffi::av_buffer_unref(&mut self.frames);
             ffi::av_buffer_unref(&mut self.device);
         }
+    }
+}
+
+/// Sets the bits a second an encoder codes at, at most, with half a
+/// second's worth to spare: before it opens, or as it codes, which NVENC
+/// and Quick Sync take up with their next picture.
+pub fn set_bit_rate(encoder: &mut ffmpeg::codec::Context, bits: i64) {
+    // SAFETY: the context is a valid AVCodecContext; an open encoder
+    // reads these fields as it codes each picture.
+    unsafe {
+        let context = encoder.as_mut_ptr();
+        (*context).bit_rate = bits;
+        (*context).rc_max_rate = bits;
+        (*context).rc_buffer_size = i32::try_from(bits / 2).unwrap_or(i32::MAX);
+    }
+}
+
+/// Tells a decoder yet to open the rate and channels of its sound, which
+/// Opus decoders take from it when no header comes first.
+pub fn set_sound(context: &mut ffmpeg::codec::Context, rate: u32, channels: i32) {
+    // SAFETY: the context is a valid AVCodecContext that has not been
+    // opened; the default layout for a count of channels is set in place.
+    unsafe {
+        let context = context.as_mut_ptr();
+        (*context).sample_rate = i32::try_from(rate).unwrap_or(48_000);
+        ffi::av_channel_layout_default(&mut (*context).ch_layout, channels);
     }
 }
 

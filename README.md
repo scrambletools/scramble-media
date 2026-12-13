@@ -8,6 +8,13 @@ plays through the system's output device by cpal; and pictures reach the
 interface when the playback clock gets to them. It also records the
 screen and cameras, exports edits, and makes thumbnails and waveforms.
 
+For calls over the internet, its `call` module codes a camera's pictures
+as H.264 on the graphics card (NVENC, VA-API, AMF, Quick Sync, Media
+Foundation or VideoToolbox) or by Cisco's OpenH264, and a microphone's
+sound as Opus, its echo and noise taken out by
+[sonora](https://crates.io/crates/sonora), WebRTC's sound processing in
+Rust. It plays the other side's sound through a jitter buffer.
+
 It grew up inside plaa as `plaa-media`, and its history came with it.
 
 ## Building
@@ -34,18 +41,28 @@ set `LIBCLANG_PATH` to LLVM's `bin` folder, unpack a shared FFmpeg build
 set `FFMPEG_DIR` to it, with its `bin` folder on the `PATH`.
 
 ASS subtitles are drawn by libass when the system has it; the crate
-loads it as it runs, so building needs nothing more.
+loads it as it runs, so building needs nothing more. OpenH264 is loaded
+the same way, from a path the app gives: Cisco's own build, which the
+person downloads from Cisco, as its license asks. The crate checks the
+file against the hashes of Cisco's releases before loading it.
 
 ## Trying it
 
 `cargo run --release --example play -- <file>` plays a file without a
 window and says what it showed, and `--example camera -- --list` lists
-the cameras FFmpeg finds. The other examples export, record the screen,
-make thumbnails and scrub through a file.
+the cameras FFmpeg finds. `--example call_echo` plays the microphone
+back a moment later as a call would, to hear the echo canceller at work
+(`--no-cleaning` turns it off). The other examples export, record the
+screen, make thumbnails and scrub through a file.
 
 `PLAA_FFMPEG_LOG=1` shows FFmpeg's own messages, and `PLAA_TEST_CAMERA=1`
 offers FFmpeg's test picture as the first camera. Both keep their plaa
 names for now.
+
+`cargo test` codes pictures with each encoder this computer has, and
+`OPENH264_LIBRARY=<path>` adds Cisco's OpenH264 from that file. The test
+that opens the default microphone runs only when asked for, with
+`cargo test -- --ignored`.
 
 ## License
 

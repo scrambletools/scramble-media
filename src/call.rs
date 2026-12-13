@@ -1,0 +1,18 @@
+//! What a call over the internet sends and hears: pictures coded as
+//! H.264 and sound as Opus, ready for a WebRTC peer to carry, the
+//! microphone's echo and noise taken out first, and the other side's
+//! sound played through a jitter buffer.
+
+mod cleaning;
+mod hearing;
+mod picture;
+mod showing;
+mod sound;
+mod speaking;
+
+pub use cleaning::FarEnd;
+pub use hearing::Hearing;
+pub use picture::{Candidate, CodedPicture, LEAST_BITS, MOST_SIZE, PictureCoder, candidates};
+pub use showing::Showing;
+pub use sound::{CodedSound, SOUND_FRAME, SOUND_RATE, SoundCoder, SoundDecoder};
+pub use speaking::{SOUND_BITS, Speaking};
