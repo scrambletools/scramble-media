@@ -1,12 +1,12 @@
 //! Asks for thumbnails of a file as the timeline would, and reports how
 //! long each took and what came back.
 //!
-//! cargo run --release -p plaa-media --example thumbnails -- <file> [width]
+//! cargo run --release --example thumbnails -- <file> [width]
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use plaa_media::Thumbnails;
+use scramble_media::Thumbnails;
 
 fn main() {
     let mut arguments = std::env::args().skip(1);

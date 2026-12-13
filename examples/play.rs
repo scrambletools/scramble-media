@@ -1,7 +1,7 @@
 //! Plays a file without a window, drawing nothing but asking for pictures
 //! as the interface does, and prints what happened.
 //!
-//! cargo run --release -p plaa-media --example play -- [--software]
+//! cargo run --release --example play -- [--software]
 //! [--at-most <lines>] [--clips <from>-<to>,...] [--insert <file>@<at>]
 //! [--sound <file>@<from>-<to>] [--picture <file>@<from>-<to>]
 //! [--picture-filter <filters>] [--sound-filter <filters>] <file>
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use std::path::PathBuf;
 
-use plaa_media::{
+use scramble_media::{
     Clip, Edit, Event, Feed, MediaInfo, Options, Other, Player, Quality, Source, Track,
 };
 
@@ -95,7 +95,7 @@ fn main() {
                 };
                 let source = other(&mut edit, PathBuf::from(file));
                 let length = edit.other(source).map_or(0.0, |other| other.duration);
-                edit.add_layer(plaa_media::edit::Layer {
+                edit.add_layer(scramble_media::edit::Layer {
                     source,
                     at: at.parse().unwrap_or(0.0),
                     from: 0.0,
@@ -108,12 +108,12 @@ fn main() {
                 let duration = edit.duration();
                 let filters = Some(value.clone());
                 let added = if option == "--picture-filter" {
-                    plaa_media::edit::Filters {
+                    scramble_media::edit::Filters {
                         picture: filters,
                         sound: None,
                     }
                 } else {
-                    plaa_media::edit::Filters {
+                    scramble_media::edit::Filters {
                         picture: None,
                         sound: filters,
                     }

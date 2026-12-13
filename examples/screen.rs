@@ -3,7 +3,7 @@
 //! node, as the ScreenCast portal shares one, and on Windows and macOS a
 //! screen by its number.
 //!
-//! cargo run --release -p plaa-media --example screen -- [--format
+//! cargo run --release --example screen -- [--format
 //! h264|hevc|av1] [--software] [--rate <pictures a second>] [--sound
 //! <device id>] <node or screen> <seconds> <to>
 
@@ -18,9 +18,9 @@ mod record {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use plaa_media::capture::{Capture, VideoEncoding};
-    use plaa_media::export::Format;
-    use plaa_media::record::{Microphone, RecordEvent, input_devices};
+    use scramble_media::capture::{Capture, VideoEncoding};
+    use scramble_media::export::Format;
+    use scramble_media::record::{Microphone, RecordEvent, input_devices};
 
     pub fn main() {
         let mut arguments = std::env::args().skip(1).peekable();
@@ -140,6 +140,6 @@ mod record {
     /// Screen number `screen`.
     #[cfg(any(windows, target_os = "macos"))]
     fn open(screen: u32) -> Result<Capture, String> {
-        Capture::open(plaa_media::capture::Target::Screen(screen))
+        Capture::open(scramble_media::capture::Target::Screen(screen))
     }
 }

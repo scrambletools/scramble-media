@@ -3,8 +3,8 @@
 //! lavfi`, the camera is FFmpeg's test picture of that name, as
 //! `testsrc2=s=1280x720:r=30`.
 //!
-//! cargo run --release -p plaa-media --example camera -- --list
-//! cargo run --release -p plaa-media --example camera -- [--input
+//! cargo run --release --example camera -- --list
+//! cargo run --release --example camera -- [--input
 //! v4l2|dshow|avfoundation|lavfi] [--format h264|hevc|av1] [--software]
 //! [--rate <per second>] [--sound <device id>] <camera> <seconds> <to>
 
@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use plaa_media::capture::{Camera, Capture, VideoEncoding, cameras};
-use plaa_media::export::Format;
-use plaa_media::record::{Microphone, RecordEvent, input_devices};
+use scramble_media::capture::{Camera, Capture, VideoEncoding, cameras};
+use scramble_media::export::Format;
+use scramble_media::record::{Microphone, RecordEvent, input_devices};
 
 fn main() {
     let mut arguments = std::env::args().skip(1).peekable();

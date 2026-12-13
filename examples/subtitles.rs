@@ -2,11 +2,11 @@
 //! picture subtitle showing at a time as a PNG, or prints the text, and
 //! the video's picture then.
 //!
-//! cargo run --release -p plaa-media --example subtitles -- <file> <track> <seconds> [subtitle.png] [frame.png]
+//! cargo run --release --example subtitles -- <file> <track> <seconds> [subtitle.png] [frame.png]
 
 use std::time::{Duration, Instant};
 
-use plaa_media::{Options, Player, Source};
+use scramble_media::{Options, Player, Source};
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

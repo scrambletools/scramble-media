@@ -1,14 +1,17 @@
 [package]
-name = "plaa-media"
-description = "plaa's media engine: FFmpeg demuxing and decoding, audio output and the clock video follows"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+name = "scramble-media"
+description = "Scramble Tools' media engine: FFmpeg demuxing and decoding, audio output and the clock video follows"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-repository.workspace = true
+repository = "https://github.com/scrambletools/scramble-media"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dependencies]
 # FFmpeg through its C libraries: the system's on Linux, bundled with the

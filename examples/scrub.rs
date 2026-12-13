@@ -2,11 +2,11 @@
 //! reports how the pictures shown followed: how often they went the wrong
 //! way, and how far behind the pointer they were.
 //!
-//! cargo run --release -p plaa-media --example scrub -- <file>
+//! cargo run --release --example scrub -- <file>
 
 use std::time::{Duration, Instant};
 
-use plaa_media::{Options, Player, Source};
+use scramble_media::{Options, Player, Source};
 
 /// How often the pointer moves and the window draws.
 const FRAME: Duration = Duration::from_millis(8);

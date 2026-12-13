@@ -1,6 +1,7 @@
-//! plaa's media engine: FFmpeg reads and decodes files and streams of
-//! nearly any format, sound plays through the system's output device, and
-//! pictures are handed to the interface when the clock reaches them.
+//! Scramble Tools' media engine, shared by plaa and foon: FFmpeg reads
+//! and decodes files and streams of nearly any format, sound plays
+//! through the system's output device, and pictures are handed to the
+//! interface when the clock reaches them.
 
 mod ass;
 pub mod audio;

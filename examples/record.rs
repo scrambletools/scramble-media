@@ -1,7 +1,7 @@
 //! Records from a sound input device, as the recording window does, and
 //! prints its levels as it goes.
 //!
-//! cargo run --release -p plaa-media --example record -- [--list]
+//! cargo run --release --example record -- [--list]
 //! [--device <id>] [--format aac|mp3|opus|flac|alac|wav] [--quality
 //! <kb/s or bits>] [--gain <dB>] [--level] <seconds> <to>
 
@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use plaa_media::export::Sound;
-use plaa_media::record::{Microphone, RecordEvent, input_devices};
+use scramble_media::export::Sound;
+use scramble_media::record::{Microphone, RecordEvent, input_devices};
 
 fn main() {
     let mut arguments = std::env::args().skip(1).peekable();

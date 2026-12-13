@@ -1,6 +1,6 @@
 //! Exports a file, as the Export dialog does, and prints how it went.
 //!
-//! cargo run --release -p plaa-media --example export -- [--format
+//! cargo run --release --example export -- [--format
 //! h264|hevc|av1|aac|mp3|opus|flac|alac|wav] [--quality <kb/s or bits>]
 //! [--lines <lines>] [--software] [--clips <from>-<to>,...] [--turns
 //! <quarter turns>] [--mirror] [--streams <picture>,<sound>] [--insert
@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use plaa_media::edit::Filters;
-use plaa_media::export::{Export, ExportEvent, Format, Job, Sound};
-use plaa_media::{Clip, Edit, Feed, MediaInfo, Other, Track};
+use scramble_media::edit::Filters;
+use scramble_media::export::{Export, ExportEvent, Format, Job, Sound};
+use scramble_media::{Clip, Edit, Feed, MediaInfo, Other, Track};
 
 /// A change to make to the edit, as an option asks.
 enum Change {
@@ -184,7 +184,7 @@ fn main() {
                 Change::Mix(path, at) => {
                     let source = other(&mut edit, path).unwrap_or_default();
                     let length = edit.other(source).map_or(0.0, |other| other.duration);
-                    let layer = plaa_media::edit::Layer {
+                    let layer = scramble_media::edit::Layer {
                         source,
                         at,
                         from: 0.0,
