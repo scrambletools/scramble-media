@@ -757,10 +757,19 @@ mod tests {
                 (bytes(1..45) + bytes(46..60)) as f64 / 58.0,
                 bytes(61..90) as f64 / 29.0,
             );
-            assert!(
-                after < before * 0.7,
-                "{candidate}: {before:.0} bytes a picture before the fall, {after:.0} after"
-            );
+            // A coder that spends less than the lower rate on this picture has nothing to cut, as OpenH264 does.
+            let lower = 600_000.0 / 8.0 / 30.0;
+            if before > lower {
+                assert!(
+                    after < before * 0.7,
+                    "{candidate}: {before:.0} bytes a picture before the fall, {after:.0} after"
+                );
+            } else {
+                assert!(
+                    after < lower,
+                    "{candidate}: {after:.0} bytes a picture after the fall, more than {lower:.0}"
+                );
+            }
             let times: Vec<Duration> = coded.iter().map(|coded| coded.time).collect();
             assert!(
                 times.windows(2).all(|pair| pair[0] < pair[1]),
