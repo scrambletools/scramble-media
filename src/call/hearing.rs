@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,10 @@ const HOLD_MOST: usize = 100;
 const DEVICE_AHEAD: Duration = Duration::from_millis(30);
 const DEVICE_LOW: Duration = Duration::from_millis(15);
 
-/// How often the player looks whether the device needs more.
+/// How often the player looks whether the device needs more, sleeping
+/// in between: a timed wait on a lock or channel lasts 16 ms on Windows
+/// unless the whole process asks for finer timers, but a sleep lasts as
+/// long as asked everywhere.
 const LOOK_EVERY: Duration = Duration::from_millis(5);
 
 /// What the buffer gives for the device's next 20 ms.
@@ -165,7 +168,6 @@ impl Jitter {
 /// What the player's thread and the handle share.
 struct Shared {
     jitter: Mutex<Jitter>,
-    arrived: Condvar,
     stop: AtomicBool,
     volume: AtomicU32,
     muted: AtomicBool,
@@ -212,7 +214,6 @@ impl Hearing {
     ) -> Self {
         let shared = Arc::new(Shared {
             jitter: Mutex::new(Jitter::default()),
-            arrived: Condvar::new(),
             stop: AtomicBool::new(false),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
@@ -246,7 +247,6 @@ impl Hearing {
     /// clock.
     pub fn heard(&self, time: Duration, data: Vec<u8>) {
         self.shared.jitter().arrived(time, data, Instant::now());
-        self.shared.arrived.notify_one();
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -289,7 +289,6 @@ impl Hearing {
 impl Drop for Hearing {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.arrived.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -364,13 +363,7 @@ fn play(output: &Output, clock: &Clock, shared: &Arc<Shared>) -> Result<(), Stri
             position += frames as f64 * step;
             clock.end_wait();
         }
-        let jitter = shared.jitter();
-        drop(
-            shared
-                .arrived
-                .wait_timeout(jitter, LOOK_EVERY)
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        std::thread::sleep(LOOK_EVERY);
     }
     Ok(())
 }
