@@ -4,13 +4,13 @@
 //! covered by the one before it, played backwards as it fades.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::cleaning::FarEnd;
-use super::sound::{Resampler, SOUND_FRAME, SOUND_RATE, SoundDecoder};
+use super::sound::{CALL_PERIOD, Resampler, SOUND_FRAME, SOUND_RATE, SoundDecoder};
 use crate::audio::{Output, SoundCopy};
 use crate::clock::Clock;
 
@@ -19,7 +19,7 @@ const FRAME: Duration = Duration::from_millis(20);
 
 /// The least and most the jitter buffer waits, and how many times the
 /// network's jitter it waits beyond a frame.
-const LEAST_WAIT: Duration = Duration::from_millis(40);
+const LEAST_WAIT: Duration = Duration::from_millis(20);
 const MOST_WAIT: Duration = Duration::from_millis(400);
 const JITTER_TIMES: f64 = 3.0;
 
@@ -37,9 +37,10 @@ const HOLD_MOST: usize = 100;
 
 /// How much sound is kept queued for the device, ahead of it, and how
 /// little before a frame that has not come is covered: more than a sound
-/// server takes at once, 25 ms.
-const DEVICE_AHEAD: Duration = Duration::from_millis(50);
-const DEVICE_LOW: Duration = Duration::from_millis(30);
+/// server takes at once, `CALL_PERIOD` on Linux and about as much on
+/// Windows and macOS.
+const DEVICE_AHEAD: Duration = Duration::from_millis(30);
+const DEVICE_LOW: Duration = Duration::from_millis(15);
 
 /// How often the player looks whether the device needs more.
 const LOOK_EVERY: Duration = Duration::from_millis(5);
@@ -174,6 +175,8 @@ struct Shared {
     copy: Mutex<Option<SoundCopy>>,
     /// The player has opened its device and decoder.
     playing: AtomicBool,
+    /// Frames covered, as they didn't come in time or wouldn't decode.
+    covered: AtomicU64,
 }
 
 impl Shared {
@@ -194,10 +197,11 @@ impl Hearing {
     /// device opens.
     pub fn start(device: Option<String>, volume: f32, muted: bool) -> Self {
         Self::start_on(volume, muted, move |clock, volume, muted| {
-            Output::open(clock.clone(), volume, muted, device.as_deref()).unwrap_or_else(|error| {
-                eprintln!("scramble-media: the call's sound plays nowhere: {error}");
-                Output::silent(clock, volume, muted)
-            })
+            Output::open_in_periods(clock.clone(), volume, muted, device.as_deref(), CALL_PERIOD)
+                .unwrap_or_else(|error| {
+                    eprintln!("scramble-media: the call's sound plays nowhere: {error}");
+                    Output::silent(clock, volume, muted)
+                })
         })
     }
 
@@ -215,6 +219,7 @@ impl Hearing {
             far: FarEnd::default(),
             copy: Mutex::new(None),
             playing: AtomicBool::new(false),
+            covered: AtomicU64::new(0),
         });
         let thread = {
             let shared = shared.clone();
@@ -273,6 +278,12 @@ impl Hearing {
     pub fn delay(&self) -> Duration {
         self.shared.jitter().wait()
     }
+
+    /// How many frames were covered so far, as they didn't come in time
+    /// or wouldn't decode.
+    pub fn covered(&self) -> u64 {
+        self.shared.covered.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for Hearing {
@@ -330,9 +341,15 @@ fn play(output: &Output, clock: &Clock, shared: &Arc<Shared>) -> Result<(), Stri
             let samples = match next {
                 Next::Frame(data) => match decoder.decode(&data) {
                     Ok(samples) if !samples.is_empty() => cover.played(samples),
-                    _ => cover.missing(),
+                    _ => {
+                        shared.covered.fetch_add(1, Ordering::Relaxed);
+                        cover.missing()
+                    }
                 },
-                Next::Missing => cover.missing(),
+                Next::Missing => {
+                    shared.covered.fetch_add(1, Ordering::Relaxed);
+                    cover.missing()
+                }
                 Next::Wait => break,
             };
             let mono = resampler.run(&samples)?;

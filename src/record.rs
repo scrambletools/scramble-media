@@ -214,6 +214,12 @@ impl Microphone {
     /// Opens input device `device`, by its id, or the system's default
     /// when it is none or gone.
     pub fn open(device: Option<&str>) -> Result<Self, String> {
+        Self::open_in_periods(device, crate::audio::SERVER_PERIOD)
+    }
+
+    /// As [`open`](Self::open), with the sound server handing over
+    /// `period` at a time on Linux, as a call's shorter one.
+    pub(crate) fn open_in_periods(device: Option<&str>, period: Duration) -> Result<Self, String> {
         crate::init();
         let device = device.map(str::to_owned);
         let (sender, receiver) = mpsc::channel();
@@ -221,7 +227,7 @@ impl Microphone {
         // until told to stop.
         let input = std::thread::Builder::new()
             .name("plaa-microphone".into())
-            .spawn(move || match open_stream(device.as_deref()) {
+            .spawn(move || match open_stream(device.as_deref(), period) {
                 Ok((stream, shared, name)) => {
                     let _ = sender.send(Ok((shared.clone(), name)));
                     while !shared.stop.load(Ordering::Relaxed) {
@@ -418,7 +424,10 @@ impl SoundTap {
 
 /// Opens an input stream from `device`, or the default one: the stream,
 /// what it shares, and the device's name.
-fn open_stream(device: Option<&str>) -> Result<(cpal::Stream, Arc<Shared>, String), String> {
+fn open_stream(
+    device: Option<&str>,
+    #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] period: Duration,
+) -> Result<(cpal::Stream, Arc<Shared>, String), String> {
     let host = cpal::default_host();
     fn find(mut devices: impl Iterator<Item = cpal::Device>, wanted: &str) -> Option<cpal::Device> {
         devices.find(|candidate| candidate.id().is_ok_and(|id| id.to_string() == wanted))
@@ -453,10 +462,11 @@ fn open_stream(device: Option<&str>) -> Result<(cpal::Stream, Arc<Shared>, Strin
     #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
     let mut config = supported.config();
     // The sound server hands sound over in large pieces unless asked for
-    // small ones, so the meter would lag: periods of 25 ms.
+    // small ones, so the meter or a call would lag: periods of `period`.
     #[cfg(target_os = "linux")]
     if host.id() == cpal::HostId::PulseAudio {
-        config.buffer_size = cpal::BufferSize::Fixed((config.sample_rate / 40).max(64));
+        config.buffer_size =
+            cpal::BufferSize::Fixed(crate::audio::period_frames(period, config.sample_rate));
     }
     let shared = Arc::new(Shared {
         rate: config.sample_rate,

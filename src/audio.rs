@@ -23,6 +23,16 @@ const RECENT: usize = 16_384;
 /// visualizer comes to rest.
 const STALE: Duration = Duration::from_millis(150);
 
+/// How much sound the sound server takes from an output, or hands over
+/// from an input, at a time on Linux, unless asked otherwise.
+pub(crate) const SERVER_PERIOD: Duration = Duration::from_millis(25);
+
+/// The frames in `period` at `rate`, as the sound server is asked for them.
+#[cfg(target_os = "linux")]
+pub(crate) fn period_frames(period: Duration, rate: u32) -> u32 {
+    ((f64::from(rate) * period.as_secs_f64()) as u32).max(64)
+}
+
 /// How long a device may take to open before playback goes on without
 /// it. A sound server that never answers, as macOS's coreaudiod at times
 /// does, would otherwise hold playback up for good.
@@ -534,9 +544,21 @@ impl Output {
         muted: bool,
         device: Option<&str>,
     ) -> Result<Self, OutputError> {
+        Self::open_in_periods(clock, volume, muted, device, SERVER_PERIOD)
+    }
+
+    /// As [`open`](Self::open), with the sound server taking `period` at
+    /// a time on Linux, as a call's shorter one.
+    pub(crate) fn open_in_periods(
+        clock: Arc<Clock>,
+        volume: f32,
+        muted: bool,
+        device: Option<&str>,
+        period: Duration,
+    ) -> Result<Self, OutputError> {
         let device = device.map(str::to_owned);
         let (shared, keeper) = open_kept(OPEN_WAIT, &UNANSWERED, move || {
-            Self::open_device(clock, volume, muted, device.as_deref())
+            Self::open_device(clock, volume, muted, device.as_deref(), period)
         })?;
         Ok(Self {
             _sink: Sink::Device { _keeper: keeper },
@@ -550,6 +572,7 @@ impl Output {
         volume: f32,
         muted: bool,
         device: Option<&str>,
+        #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] period: Duration,
     ) -> Result<(cpal::Stream, Arc<Shared>), OutputError> {
         let host = cpal::default_host();
         let chosen = device.and_then(|wanted| {
@@ -567,10 +590,10 @@ impl Output {
         let mut config = supported.config();
         // The sound server holds two seconds of sound unless asked for
         // less, so each start and seek would be heard that late: periods
-        // of 25 ms, two of them buffered.
+        // of `period`, two of them buffered.
         #[cfg(target_os = "linux")]
         if host.id() == cpal::HostId::PulseAudio {
-            config.buffer_size = cpal::BufferSize::Fixed((config.sample_rate / 40).max(64));
+            config.buffer_size = cpal::BufferSize::Fixed(period_frames(period, config.sample_rate));
         }
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),

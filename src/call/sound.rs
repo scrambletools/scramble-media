@@ -13,6 +13,11 @@ use crate::ffi;
 pub const SOUND_RATE: u32 = 48_000;
 pub const SOUND_FRAME: usize = 960;
 
+/// How much sound the sound server takes from a call's speaker, or hands
+/// over from its microphone, at a time on Linux: little, as each side
+/// hears the other that much later.
+pub(crate) const CALL_PERIOD: Duration = Duration::from_millis(10);
+
 /// A frame of a call's sound coded as Opus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodedSound {

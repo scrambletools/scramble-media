@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::cleaning::{Cleaner, FarEnd};
-use super::sound::{CodedSound, Resampler, SOUND_RATE, SoundCoder, sample_time};
+use super::sound::{CALL_PERIOD, CodedSound, Resampler, SOUND_RATE, SoundCoder, sample_time};
 use crate::record::{Microphone, SoundTap, sound_time};
 
 /// The bits a second a call's sound is coded at: speech, clearly.
@@ -37,7 +37,7 @@ impl Speaking {
         (muted, far): (bool, Option<FarEnd>),
         send: impl FnMut(CodedSound) + Send + 'static,
     ) -> Result<Self, String> {
-        let microphone = Microphone::open(device)?;
+        let microphone = Microphone::open_in_periods(device, CALL_PERIOD)?;
         let tap = microphone.tap();
         let muted = Arc::new(AtomicBool::new(muted));
         let stop = Arc::new(AtomicBool::new(false));
