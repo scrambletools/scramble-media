@@ -216,12 +216,24 @@ pub(crate) fn spawn_video(
         black: (size.0.max(2), size.1.max(2)),
         filter: crate::filter::PictureFilter::default(),
         chain: Chain::default(),
+        live_h264: false,
     };
     let thread = std::thread::Builder::new()
         .name("plaa-video".into())
         .spawn(move || worker.run())
         .map_err(|_| ffmpeg::Error::External)?;
     Ok(((queue, thread), device))
+}
+
+/// Marks a picture whose stream says no YCbCr matrix or range as BT.709
+/// at video range, as the Basic Video Profile has a network's H.264.
+fn unmarked_as_bt709(frame: &mut ffmpeg::frame::Video) {
+    if frame.color_space() == ffmpeg::color::Space::Unspecified {
+        frame.set_color_space(ffmpeg::color::Space::BT709);
+    }
+    if frame.color_range() == ffmpeg::color::Range::Unspecified {
+        frame.set_color_range(ffmpeg::color::Range::MPEG);
+    }
 }
 
 /// The time base of a live source's picture packets: microseconds from
@@ -286,6 +298,7 @@ pub(crate) fn spawn_live_video(
         black: (2, 2),
         filter: crate::filter::PictureFilter::default(),
         chain: Chain::default(),
+        live_h264: codec == ffmpeg::codec::Id::H264,
     };
     let thread = std::thread::Builder::new()
         .name("plaa-video".into())
@@ -453,6 +466,10 @@ struct VideoDecoder {
     /// The filters the part playing goes through, and their graph.
     filter: crate::filter::PictureFilter,
     chain: Chain,
+    /// Live H.264 from a network, whose pictures are BT.709 at video
+    /// range where the stream says no colours, as the Basic Video Profile
+    /// has them; a file's keep the usual guess by size.
+    live_h264: bool,
 }
 
 /// The filter chain of the part playing, for picture or sound: looked up
@@ -702,6 +719,10 @@ impl VideoDecoder {
         } else {
             frame
         };
+        let mut frame = frame;
+        if self.live_h264 {
+            unmarked_as_bt709(&mut frame);
+        }
         self.black = (frame.width().max(2), frame.height().max(2));
         // The part's filters see the picture upright, and give it so.
         let chain = self
@@ -1700,6 +1721,26 @@ fn still(parameters: ffmpeg::codec::Parameters, packet: &ffmpeg::Packet) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmarked_network_h264_is_bt709_at_video_range() {
+        use ffmpeg::color::{Range, Space};
+        let mut small = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 640, 360);
+        unmarked_as_bt709(&mut small);
+        assert_eq!(
+            (small.color_space(), small.color_range()),
+            (Space::BT709, Range::MPEG)
+        );
+        // What the stream says stays.
+        let mut said = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 640, 360);
+        said.set_color_space(Space::BT470BG);
+        said.set_color_range(Range::JPEG);
+        unmarked_as_bt709(&mut said);
+        assert_eq!(
+            (said.color_space(), said.color_range()),
+            (Space::BT470BG, Range::JPEG)
+        );
+    }
 
     #[test]
     fn tempo_is_chained_below_half_speed() {

@@ -30,6 +30,55 @@ impl Sps {
     pub fn basic_video(&self) -> bool {
         self.constrained_baseline() && self.level <= 40
     }
+
+    /// Whether the stream meets the Basic Video Profile for pictures
+    /// `width` by `height` at `rate` a second: as [`Self::basic_video`],
+    /// and at no higher a level than [`level_for`] the pictures.
+    pub fn basic_video_at(&self, width: u32, height: u32, rate: u32) -> bool {
+        self.basic_video() && self.level <= level_for(width, height, rate)
+    }
+}
+
+/// Each level's `level_idc`, with the most macroblocks a picture and a
+/// second may hold at it and the most bits a second in the Baseline
+/// profile, as ITU-T H.264 Table A-1 has them.
+const LEVELS: [(u8, u32, u32, usize); 16] = [
+    (10, 99, 1_485, 64_000),
+    (11, 396, 3_000, 192_000),
+    (12, 396, 6_000, 384_000),
+    (13, 396, 11_880, 768_000),
+    (20, 396, 11_880, 2_000_000),
+    (21, 792, 19_800, 4_000_000),
+    (22, 1_620, 20_250, 4_000_000),
+    (30, 1_620, 40_500, 10_000_000),
+    (31, 3_600, 108_000, 14_000_000),
+    (32, 5_120, 216_000, 20_000_000),
+    (40, 8_192, 245_760, 20_000_000),
+    (41, 8_192, 245_760, 50_000_000),
+    (42, 8_704, 522_240, 50_000_000),
+    (50, 22_080, 589_824, 135_000_000),
+    (51, 36_864, 983_040, 240_000_000),
+    (52, 36_864, 2_073_600, 240_000_000),
+];
+
+/// The lowest `level_idc` that holds pictures `width` by `height` at
+/// `rate` a second, which the Basic Video Profile has a talker keep to:
+/// 31 at 720p and 40 at 1080p, up to 30 a second.
+pub fn level_for(width: u32, height: u32, rate: u32) -> u8 {
+    level_for_bits(width, height, rate, 0)
+}
+
+/// The lowest `level_idc` that holds pictures `width` by `height` at
+/// `rate` a second, coded in `bits` a second.
+pub fn level_for_bits(width: u32, height: u32, rate: u32, bits: usize) -> u8 {
+    let blocks = width.div_ceil(16) * height.div_ceil(16);
+    let each_second = blocks.saturating_mul(rate);
+    LEVELS
+        .iter()
+        .find(|(_, most, most_a_second, most_bits)| {
+            blocks <= *most && each_second <= *most_a_second && bits <= *most_bits
+        })
+        .map_or(52, |(level, ..)| *level)
 }
 
 /// The first sequence parameter set in `data`, H.264 in Annex B.
@@ -136,5 +185,24 @@ mod tests {
         assert!(!sps_of(66, 0xc0, 41).basic_video());
         // Level 1b.
         assert!(sps_of(66, 0xd0, 11).basic_video());
+    }
+
+    #[test]
+    fn levels_no_higher_than_the_pictures_need() {
+        assert_eq!(level_for(1280, 720, 30), 31);
+        assert_eq!(level_for(1920, 1080, 30), 40);
+        assert_eq!(level_for(1920, 1080, 60), 42);
+        assert_eq!(level_for(3840, 2160, 30), 51);
+        assert_eq!(level_for(640, 480, 30), 30);
+        assert_eq!(level_for(320, 240, 30), 13);
+        // More bits a second than level 1.3 takes.
+        assert_eq!(level_for_bits(320, 240, 30, 1_000_000), 20);
+        assert_eq!(level_for_bits(1280, 720, 30, 4_000_000), 31);
+        assert_eq!(level_for_bits(1920, 1080, 30, 25_000_000), 41);
+        assert!(sps_of(66, 0xc0, 31).basic_video_at(1280, 720, 30));
+        assert!(!sps_of(66, 0xc0, 40).basic_video_at(1280, 720, 30));
+        assert!(sps_of(66, 0xc0, 40).basic_video_at(1920, 1080, 30));
+        // Level 4.2, above the 4.0 a call keeps to.
+        assert!(!sps_of(66, 0xc0, 42).basic_video_at(1920, 1080, 60));
     }
 }

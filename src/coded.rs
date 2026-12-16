@@ -147,6 +147,18 @@ impl Drop for CodedCamera {
     }
 }
 
+/// The most octets of pictures a second a camera's coding sends: what a
+/// call's AVB stream carries in its reservation, one AVTP frame of 1500
+/// octets each Class B interval, 4000 a second, less their headers, as
+/// the Basic Video Profile reserves it.
+const MOST_A_SECOND: usize = 5_850_000;
+
+/// The most octets a picture may take at `rate` pictures a second, so
+/// that it leaves within its own picture's time: 195,000 at 30.
+pub(crate) fn most_a_picture(rate: u32) -> usize {
+    MOST_A_SECOND / usize::try_from(rate.max(1)).unwrap_or(1)
+}
+
 /// The H.264 encoders tried for a camera whose own coding cannot go out
 /// as it is, the quickest first: the Mac's own, then x264.
 const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
@@ -162,6 +174,7 @@ const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
 /// with a key picture each second and its parameter sets before it; or
 /// MJPEG, baseline JPEGs in 4:2:0, in BT.601 at full range as JFIF has
 /// it, with JPEG's suggested Huffman tables, as RFC 2435 carries them.
+/// No picture takes more than [`most_a_picture`].
 pub(crate) struct LowDelay {
     encoder: ffmpeg::encoder::Video,
     size: (u32, u32),
@@ -175,7 +188,15 @@ pub(crate) struct LowDelay {
     boxed: Option<ffmpeg::frame::Video>,
     packet: ffmpeg::Packet,
     count: i64,
+    /// When the last key picture was coded, for the next a second after.
+    last_key: Option<Instant>,
+    /// The most a JPEG may take; one larger is left out, which costs only
+    /// that picture, while the rate control comes down to it.
+    most: Option<usize>,
 }
+
+/// The longest between two key pictures, however few pictures come.
+const KEY_EVERY: Duration = Duration::from_secs(1);
 
 /// A picture's size, pixel format, YCbCr matrix and range.
 type Shape = (
@@ -292,6 +313,8 @@ impl LowDelay {
             encoder.set_time_base(ffmpeg::Rational::new(1, rate));
             encoder.set_frame_rate(Some(ffmpeg::Rational::new(rate, 1)));
             encoder.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
+            // No more on average than the reservation carries.
+            let bits = bits.min(MOST_A_SECOND * 8);
             encoder.set_bit_rate(bits);
             encoder.set_max_b_frames(0);
             encoder.set_gop(rate.unsigned_abs());
@@ -306,13 +329,20 @@ impl LowDelay {
                 );
             }
             let mut options = ffmpeg::Dictionary::new();
+            // A buffer of a picture's most, so that no picture takes more.
+            let most_bits = most_a_picture(rate.unsigned_abs()) * 8;
             match *name {
                 "libx264" => {
                     encoder.set_max_bit_rate(bits);
+                    options.set("bufsize", &most_bits.to_string());
                     options.set("preset", "veryfast");
                     options.set("tune", "zerolatency");
                     options.set("profile", "baseline");
-                    options.set("level", "4.0");
+                    // The level the pictures and their bits need, at most 4.0.
+                    let level =
+                        crate::h264::level_for_bits(size.0, size.1, rate.unsigned_abs(), bits)
+                            .min(40);
+                    options.set("level", &format!("{}.{}", level / 10, level % 10));
                     options.set("x264-params", "repeat-headers=1:annexb=1:scenecut=0");
                 }
                 "h264_videotoolbox" => {
@@ -321,9 +351,20 @@ impl LowDelay {
                     options.set("profile", "constrained_baseline");
                 }
                 // JPEG's suggested tables, which a listener puts back, not
-                // tables of its own; FFmpeg's JPEG encoder wants no most
-                // bits a second without a buffer to keep to it.
-                _ => options.set("huffman", "default"),
+                // tables of its own; FFmpeg's JPEG encoder keeps to a most
+                // bits a second only with a buffer, here a picture's most.
+                _ => {
+                    options.set("huffman", "default");
+                    // Coarser than JPEG's usual most, 31, where a busy picture needs it to fit; its tables stay 8-bit.
+                    options.set("qmax", "69");
+                    // Its rate control keeps to the most in lambda, 118 to a step.
+                    options.set("lmax", &(69 * 118).to_string());
+                    options.set(
+                        "maxrate",
+                        &(most_bits * rate.unsigned_abs() as usize).to_string(),
+                    );
+                    options.set("bufsize", &most_bits.to_string());
+                }
             }
             match encoder.open_as_with(codec, options) {
                 Ok(encoder) => {
@@ -336,6 +377,9 @@ impl LowDelay {
                         boxed: None,
                         packet: ffmpeg::Packet::empty(),
                         count: 0,
+                        last_key: None,
+                        most: (coding == Coding::Mjpeg)
+                            .then(|| most_a_picture(rate.unsigned_abs())),
                     });
                 }
                 Err(error) => last = format!("{name}: {error}"),
@@ -353,6 +397,19 @@ impl LowDelay {
         let picture = self.boxed.as_mut().unwrap_or(&mut self.scaled);
         picture.set_pts(Some(self.count));
         self.count += 1;
+        // A key picture a second after the last, where the encoder's own count of pictures would wait longer.
+        let now = Instant::now();
+        let key = self
+            .last_key
+            .is_none_or(|last| now.duration_since(last) >= KEY_EVERY);
+        if key {
+            self.last_key = Some(now);
+        }
+        picture.set_kind(if key {
+            ffmpeg::picture::Type::I
+        } else {
+            ffmpeg::picture::Type::None
+        });
         if self.encoder.send_frame(picture).is_err() {
             return Vec::new();
         }
@@ -424,11 +481,13 @@ impl LowDelay {
     }
 
     /// The access units the encoder has ready, each with whether it holds
-    /// a key picture.
+    /// a key picture; none of a JPEG larger than [`Self::most`].
     fn units(&mut self) -> Vec<(Vec<u8>, bool)> {
         let mut units = Vec::new();
         while self.encoder.receive_packet(&mut self.packet).is_ok() {
-            if let Some(data) = self.packet.data() {
+            if let Some(data) = self.packet.data()
+                && self.most.is_none_or(|most| data.len() <= most)
+            {
                 units.push((data.to_vec(), self.packet.is_key()));
             }
         }
@@ -855,9 +914,19 @@ mod tests {
             nal_types(first).contains(&7),
             "SPS before the first picture"
         );
-        // Constrained Baseline at level 4.0 or lower.
+        // Constrained Baseline at level 4.0 or lower, and no higher than the pictures and bits need.
         let sps = crate::h264::sps(first).expect("an SPS");
         assert!(sps.basic_video(), "{sps:?}");
+        if coder
+            .encoder
+            .codec()
+            .is_some_and(|codec| codec.name() == "libx264")
+        {
+            assert!(
+                sps.level <= crate::h264::level_for_bits(320, 240, 30, 1_000_000),
+                "{sps:?}"
+            );
+        }
         // The next key picture, about a second on, has them again.
         let again = units
             .iter()
@@ -865,6 +934,53 @@ mod tests {
             .find(|(_, key)| *key)
             .expect("a second key picture");
         assert!(nal_types(&again.0).contains(&7));
+    }
+
+    /// A picture `width` by `height` of noise from `seed`; at 1280 by 720 it codes as large as pictures get.
+    fn noise(seed: u64, width: u32, height: u32) -> ffmpeg::frame::Video {
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
+        let mut state = seed | 1;
+        for plane in 0..3 {
+            for sample in frame.data_mut(plane) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *sample = 16 + (state % 220) as u8;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn no_picture_takes_more_than_the_reservation_carries() {
+        crate::init();
+        let most = most_a_picture(30);
+        assert_eq!(most, 195_000);
+        // At the bits a call codes them in: JPEGs of noise, as large as pictures get, of which
+        // those still too large are left out; H.264 of noise scaled up four times, as busy as a
+        // camera's pictures get, as noise itself is larger than its coarsest step makes fit.
+        for (coding, bits, made) in [
+            (Coding::Mjpeg, 20_000_000, (1280, 720)),
+            (Coding::H264, 4_000_000, (320, 180)),
+        ] {
+            let mut coder = match LowDelay::open(coding, (1280, 720), 30, bits) {
+                Ok(coder) => coder,
+                Err(error) => {
+                    eprintln!("no {coding:?} encoder here to test with: {error}");
+                    continue;
+                }
+            };
+            let mut units: Vec<(Vec<u8>, bool)> = (0..20)
+                .flat_map(|seed| coder.code(&noise(seed + 1, made.0, made.1)))
+                .collect();
+            units.extend(coder.finish());
+            assert!(!units.is_empty(), "{coding:?} coded nothing");
+            let largest = units.iter().map(|(unit, _)| unit.len()).max().unwrap_or(0);
+            assert!(
+                largest <= most,
+                "{coding:?}: a picture of {largest} octets, past {most}"
+            );
+        }
     }
 
     #[test]

@@ -51,7 +51,8 @@ use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
-    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
@@ -511,6 +512,11 @@ impl Coder {
                 );
                 let rate = NSNumber::numberWithUnsignedInt(rate);
                 coder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, &rate);
+                // A key picture each second, however few pictures the camera gives.
+                coder.set(
+                    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                    &NSNumber::numberWithDouble(1.0),
+                );
                 coder.set(kVTCompressionPropertyKey_ExpectedFrameRate, &rate);
                 coder.set(
                     kVTCompressionPropertyKey_AverageBitRate,
@@ -874,7 +880,64 @@ mod tests {
         let units = units.lock().unwrap_or_else(PoisonError::into_inner);
         let first = units.first().expect("a coded picture");
         let sps = crate::h264::sps(first).expect("an SPS before the first picture");
-        assert!(sps.basic_video(), "{sps:?}");
+        assert!(sps.basic_video_at(1280, 720, 30), "{sps:?}");
+    }
+
+    #[test]
+    fn a_key_picture_comes_each_second_at_half_the_rate() {
+        let units = Arc::new(Mutex::new(Vec::new()));
+        let kept = units.clone();
+        let base = Instant::now();
+        let out = Arc::new(Out {
+            picture: Mutex::new(Box::new(move |unit, _| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(unit);
+            })),
+            base,
+        });
+        let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
+            Ok(coder) => coder,
+            Err(error) => {
+                eprintln!("no VideoToolbox H.264 here to test with: {error}");
+                return;
+            }
+        };
+        // Pictures 15 a second, half the rate the session expects, for 3 seconds.
+        for index in 0..45u64 {
+            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
+            // SAFETY: an NV12 buffer of the session's size, made here and
+            // released as it drops.
+            let pixels = unsafe {
+                let status =
+                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
+                assert_eq!(status, 0);
+                CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"))
+            };
+            coder.code(&pixels, base + Duration::from_millis(index * 1000 / 15));
+        }
+        // SAFETY: the session lives until the coder drops.
+        unsafe {
+            coder.session.complete_frames(kCMTimeInvalid);
+        }
+        let units = units.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<usize> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| crate::h264::sps(unit).is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(keys.first(), Some(&0));
+        // 15 pictures a second: a key at least every 15.
+        assert!(
+            keys.windows(2).all(|pair| pair[1] - pair[0] <= 15),
+            "keys at {keys:?}"
+        );
+        assert!(
+            units.len() - keys.last().expect("a key") <= 15,
+            "keys at {keys:?} of {}",
+            units.len()
+        );
     }
 
     /// The colours the H.264 of five pictures says, a session's for the
