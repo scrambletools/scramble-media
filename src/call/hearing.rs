@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::cleaning::FarEnd;
 use super::sound::{CALL_PERIOD, Resampler, SOUND_FRAME, SOUND_RATE, SoundDecoder};
-use crate::audio::{Output, SoundCopy};
+use crate::audio::{Output, OutputError, SoundCopy};
 use crate::clock::Clock;
 
 /// How long each frame lasts.
@@ -47,6 +47,11 @@ const DEVICE_LOW: Duration = Duration::from_millis(15);
 /// unless the whole process asks for finer timers, but a sleep lasts as
 /// long as asked everywhere.
 const LOOK_EVERY: Duration = Duration::from_millis(5);
+
+/// How long sound plays nowhere before a device that didn't open is
+/// tried again, and how soon after one was opened in place of a lost one
+/// another may be.
+const REOPEN_EVERY: Duration = Duration::from_secs(1);
 
 /// What the buffer gives for the device's next 20 ms.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +102,20 @@ impl Jitter {
     /// How long frames wait to even out the network's jitter.
     fn wait(&self) -> Duration {
         (FRAME + Duration::from_secs_f64(self.jitter * JITTER_TIMES)).clamp(LEAST_WAIT, MOST_WAIT)
+    }
+
+    /// Starts playing anew, as on another device: from the frames that
+    /// came last, no more than the wait's worth.
+    fn restart(&mut self) {
+        self.next = None;
+        self.missing = 0;
+        while self
+            .frames
+            .first_key_value()
+            .is_some_and(|(first, _)| self.held(*first) > self.wait())
+        {
+            self.frames.pop_first();
+        }
     }
 
     /// How much sound waits from `from` on.
@@ -195,22 +214,19 @@ pub struct Hearing {
 
 impl Hearing {
     /// Plays through output device `device`, by its id, or the system's
-    /// default, at `volume` from 0 to 1; nowhere, in time, where no
-    /// device opens.
+    /// default, at `volume` from 0 to 1; nowhere, in time, while no
+    /// device opens. A device that goes, or stops being the default it
+    /// was opened as, is opened again, or the new default in its place.
     pub fn start(device: Option<String>, volume: f32, muted: bool) -> Self {
         Self::start_on(volume, muted, move |clock, volume, muted| {
-            Output::open_in_periods(clock.clone(), volume, muted, device.as_deref(), CALL_PERIOD)
-                .unwrap_or_else(|error| {
-                    eprintln!("scramble-media: the call's sound plays nowhere: {error}");
-                    Output::silent(clock, volume, muted)
-                })
+            Output::open_in_periods(clock, volume, muted, device.as_deref(), CALL_PERIOD)
         })
     }
 
     fn start_on(
         volume: f32,
         muted: bool,
-        open: impl FnOnce(Arc<Clock>, f32, bool) -> Output + Send + 'static,
+        open: impl FnMut(Arc<Clock>, f32, bool) -> Result<Output, OutputError> + Send + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
             jitter: Mutex::new(Jitter::default()),
@@ -226,18 +242,7 @@ impl Hearing {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("scramble-call-sound".into())
-                .spawn(move || {
-                    let clock = Arc::new(Clock::new());
-                    clock.set_paused(false);
-                    let output = open(
-                        clock.clone(),
-                        f32::from_bits(shared.volume.load(Ordering::Relaxed)),
-                        shared.muted.load(Ordering::Relaxed),
-                    );
-                    if let Err(error) = play(&output, &clock, &shared) {
-                        eprintln!("scramble-media: the call's sound stopped: {error}");
-                    }
-                })
+                .spawn(move || keep_playing(open, &shared))
                 .ok()
         };
         Self { shared, thread }
@@ -295,9 +300,95 @@ impl Drop for Hearing {
     }
 }
 
+/// Plays through what `open` opens until stopped, opening it again when
+/// it's lost, and trying again every `REOPEN_EVERY` while it won't open.
+fn keep_playing(
+    mut open: impl FnMut(Arc<Clock>, f32, bool) -> Result<Output, OutputError>,
+    shared: &Arc<Shared>,
+) {
+    // When a device was last opened again, or tried.
+    let mut reopened: Option<Instant> = None;
+    // The last device didn't open, so the sound plays nowhere.
+    let mut nowhere = false;
+    while !shared.stop.load(Ordering::Relaxed) {
+        let clock = Arc::new(Clock::new());
+        clock.set_paused(false);
+        let (volume, muted) = (
+            f32::from_bits(shared.volume.load(Ordering::Relaxed)),
+            shared.muted.load(Ordering::Relaxed),
+        );
+        let (output, until) = match open(clock.clone(), volume, muted) {
+            Ok(output) => {
+                if std::mem::take(&mut nowhere) {
+                    eprintln!("scramble-media: the call's sound plays again");
+                }
+                (output, None)
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut nowhere, true) {
+                    eprintln!("scramble-media: the call's sound plays nowhere for now: {error}");
+                }
+                (
+                    Output::silent(clock.clone(), volume, muted),
+                    Some(Instant::now() + REOPEN_EVERY),
+                )
+            }
+        };
+        shared.jitter().restart();
+        let played = play(&output, &clock, shared, until);
+        // Closed before another opens.
+        drop(output);
+        match played {
+            Ok(Played::Stopped) => return,
+            Ok(Played::Reopen) => {
+                if until.is_none() {
+                    eprintln!(
+                        "scramble-media: the call's sound output was lost, so it opens again"
+                    );
+                }
+                // A device lost as soon as it opens isn't opened over and over.
+                if let Some(reopened) = reopened
+                    && !rest(reopened + REOPEN_EVERY, &shared.stop)
+                {
+                    return;
+                }
+                reopened = Some(Instant::now());
+            }
+            Err(error) => {
+                eprintln!("scramble-media: the call's sound stopped: {error}");
+                return;
+            }
+        }
+    }
+}
+
+/// Waits until `until`, or until `stop`: whether it wasn't stopped.
+fn rest(until: Instant, stop: &AtomicBool) -> bool {
+    while Instant::now() < until {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+/// Why playing on a device ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Played {
+    Stopped,
+    /// The device was lost, or the time came to try one again.
+    Reopen,
+}
+
 /// Keeps the device's queue `DEVICE_AHEAD` full from the jitter buffer
-/// until stopped.
-fn play(output: &Output, clock: &Clock, shared: &Arc<Shared>) -> Result<(), String> {
+/// until stopped, or until the device is lost or it's `until`.
+fn play(
+    output: &Output,
+    clock: &Clock,
+    shared: &Arc<Shared>,
+    until: Option<Instant>,
+) -> Result<Played, String> {
     let device = output.shared.clone();
     device.set_copy(Some({
         let shared = shared.clone();
@@ -324,6 +415,9 @@ fn play(output: &Output, clock: &Clock, shared: &Arc<Shared>) -> Result<(), Stri
     shared.jitter().margin = DEVICE_LOW;
     shared.playing.store(true, Ordering::Relaxed);
     while !shared.stop.load(Ordering::Relaxed) {
+        if device.lost() || until.is_some_and(|until| Instant::now() >= until) {
+            return Ok(Played::Reopen);
+        }
         device.set_volume(f32::from_bits(shared.volume.load(Ordering::Relaxed)));
         device.set_muted(shared.muted.load(Ordering::Relaxed));
         // The output waits, once it has run dry, until told the sound has
@@ -358,14 +452,14 @@ fn play(output: &Output, clock: &Clock, shared: &Arc<Shared>) -> Result<(), Stri
                 .flat_map(|sample| std::iter::repeat_n(sample, channels))
                 .collect();
             if !device.push(0, position, step, spread, &shared.stop) {
-                return Ok(());
+                return Ok(Played::Stopped);
             }
             position += frames as f64 * step;
             clock.end_wait();
         }
         std::thread::sleep(LOOK_EVERY);
     }
-    Ok(())
+    Ok(Played::Stopped)
 }
 
 /// Covers frames that never came with the last that did.
@@ -524,6 +618,20 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_plays_on_from_the_newest_frames() {
+        let start = Instant::now();
+        let mut jitter = Jitter::default();
+        arrive(&mut jitter, start, (0..20).map(|number| (number, 0)));
+        assert_eq!(jitter.next(true), Next::Frame(frame(1)));
+        jitter.restart();
+        // A wait's worth is left, which isn't enough to start on.
+        assert_eq!(jitter.next(true), Next::Wait);
+        arrive(&mut jitter, start, [(20, 0), (21, 0)]);
+        assert_eq!(jitter.next(true), Next::Frame(frame(19)));
+        assert_eq!(jitter.next(true), Next::Frame(frame(20)));
+    }
+
+    #[test]
     fn uneven_arrival_makes_it_wait_longer() {
         let start = Instant::now();
         let mut jitter = Jitter::default();
@@ -538,33 +646,44 @@ mod tests {
         assert!(uneven.wait() > at(150), "{:?}", uneven.wait());
     }
 
-    /// A second of tone through the coder, the jitter buffer and a
-    /// silent device comes out as the tone, in time.
-    #[test]
-    fn a_call_hears_what_was_said() {
-        let copied = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let hearing = Hearing::start_on(1.0, false, |clock, volume, muted| {
-            Output::silent(clock, volume, muted)
-        });
+    /// Starts hearing on silent devices, which `opened` keeps, and hands
+    /// a copy of what plays to `copied`, one channel; once it's playing.
+    fn hear_silently(
+        opened: &Arc<Mutex<Vec<Arc<crate::audio::Shared>>>>,
+        copied: &Arc<Mutex<Vec<f32>>>,
+    ) -> Hearing {
+        let hearing = {
+            let opened = opened.clone();
+            Hearing::start_on(1.0, false, move |clock, volume, muted| {
+                let output = Output::silent(clock, volume, muted);
+                opened.lock().unwrap().push(output.shared.clone());
+                Ok(output)
+            })
+        };
         hearing.set_copy(Some({
             let copied = copied.clone();
             Arc::new(move |samples: &[f32], _rate| {
                 copied.lock().unwrap().extend(samples.iter().step_by(2));
             })
         }));
-        let opened = Instant::now();
+        let started = Instant::now();
         while !hearing.shared.playing.load(Ordering::Relaxed) {
-            assert!(opened.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < Duration::from_secs(5));
             std::thread::sleep(at(5));
         }
+        hearing
+    }
+
+    /// Sends a second of tone to `hearing` in time, calling `meanwhile`
+    /// with each frame's number as it goes, then waits for it to play.
+    fn say_a_tone(hearing: &Hearing, mut meanwhile: impl FnMut(usize)) {
         let mut coder = SoundCoder::new(32_000).unwrap();
         let tone: Vec<f32> = (0..SOUND_RATE as usize)
             .map(|at| (at as f32 * 440.0 * std::f32::consts::TAU / SOUND_RATE as f32).sin() * 0.5)
             .collect();
-        // Heard from the first frame sent on.
-        copied.lock().unwrap().clear();
         let start = Instant::now();
         for (number, chunk) in tone.chunks(SOUND_FRAME).enumerate() {
+            meanwhile(number);
             let time = at(number as u64 * 20);
             for coded in coder.code(chunk, time).unwrap() {
                 hearing.heard(coded.time, coded.data);
@@ -574,14 +693,31 @@ mod tests {
             }
         }
         std::thread::sleep(at(300));
-        drop(hearing);
-        let copied = copied.lock().unwrap();
-        let loud: Vec<usize> = (0..copied.len() / 480)
+    }
+
+    /// Which 10 ms pieces of `copied` are loud.
+    fn loud_pieces(copied: &[f32]) -> Vec<usize> {
+        (0..copied.len() / 480)
             .filter(|chunk| {
                 let piece = &copied[chunk * 480..(chunk + 1) * 480];
                 piece.iter().map(|sample| sample * sample).sum::<f32>() / 480.0 > 0.05
             })
-            .collect();
+            .collect()
+    }
+
+    /// A second of tone through the coder, the jitter buffer and a
+    /// silent device comes out as the tone, in time.
+    #[test]
+    fn a_call_hears_what_was_said() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let copied = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let hearing = hear_silently(&opened, &copied);
+        // Heard from the first frame sent on.
+        copied.lock().unwrap().clear();
+        say_a_tone(&hearing, |_| {});
+        drop(hearing);
+        let copied = copied.lock().unwrap();
+        let loud = loud_pieces(&copied);
         // About a second of it is loud, from within 200 ms, to the end in
         // time: a few pieces may be covered, as when the sender here runs
         // late while other tests keep the computer busy.
@@ -598,5 +734,60 @@ mod tests {
             .filter(|pair| pair[1] != pair[0] + 1)
             .count();
         assert!(gaps <= 3, "{gaps} gaps: {loud:?}");
+    }
+
+    /// A device lost partway through is opened again, and the tone goes
+    /// on through the new one after a short gap.
+    #[test]
+    fn a_lost_output_is_opened_again() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let copied = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let hearing = hear_silently(&opened, &copied);
+        copied.lock().unwrap().clear();
+        say_a_tone(&hearing, |number| {
+            if number == 25 {
+                opened.lock().unwrap()[0].lose();
+            }
+        });
+        drop(hearing);
+        assert_eq!(opened.lock().unwrap().len(), 2, "opened again once");
+        let loud = loud_pieces(&copied.lock().unwrap());
+        // Most of it is heard, to the end, missing what the lost device
+        // held and the wait to start again: about 80 ms.
+        assert!(
+            (80..=101).contains(&loud.len()),
+            "{} loud pieces",
+            loud.len()
+        );
+        let span = loud[loud.len() - 1] - loud[0] + 1;
+        assert!((95..=105).contains(&span), "the tone lasted {span}0 ms");
+    }
+
+    /// A device that doesn't open is tried again after `REOPEN_EVERY`,
+    /// while the sound plays nowhere in time.
+    #[test]
+    fn a_device_that_did_not_open_is_tried_again() {
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        let hearing = {
+            let tried = tried.clone();
+            Hearing::start_on(1.0, false, move |clock, volume, muted| {
+                let mut tried = tried.lock().unwrap();
+                tried.push(started.elapsed());
+                if tried.len() == 1 {
+                    return Err(OutputError::NoDevice);
+                }
+                Ok(Output::silent(clock, volume, muted))
+            })
+        };
+        while tried.lock().unwrap().len() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(at(10));
+        }
+        std::thread::sleep(REOPEN_EVERY + at(200));
+        drop(hearing);
+        let tried = tried.lock().unwrap();
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert!(tried[1] - tried[0] >= REOPEN_EVERY, "{tried:?}");
     }
 }

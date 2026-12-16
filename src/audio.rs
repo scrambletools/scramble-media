@@ -126,6 +126,8 @@ pub struct Shared {
     /// The volume as the slider has it, 0 to 1, as f32 bits.
     volume: AtomicU32,
     muted: AtomicBool,
+    /// The stream said it plays no more, or not where it should.
+    lost: AtomicBool,
     pub rate: u32,
     pub channels: u16,
 }
@@ -264,6 +266,19 @@ impl Shared {
         }
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         volume * volume * volume
+    }
+
+    /// Whether the device went, or stopped being the system's default
+    /// that it was opened as: nothing more is heard from it, and another
+    /// output has to be opened.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Says the device went, as a stream's error would.
+    #[cfg(test)]
+    pub(crate) fn lose(&self) {
+        self.lost.store(true, Ordering::Relaxed);
     }
 
     /// Hands a copy of what plays to `to`, or to nothing.
@@ -603,6 +618,7 @@ impl Output {
             clock,
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
+            lost: AtomicBool::new(false),
             rate: config.sample_rate,
             channels: config.channels,
         });
@@ -635,6 +651,7 @@ impl Output {
             clock,
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
+            lost: AtomicBool::new(false),
             rate: 48_000,
             channels: 2,
         });
@@ -683,10 +700,29 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
                     .unwrap_or_default();
                 callback.fill(out, latency);
             },
-            |error| eprintln!("plaa: audio output: {error}"),
+            {
+                let shared = shared.clone();
+                move |error| {
+                    eprintln!("plaa: audio output: {error}");
+                    if ends_stream(&error) {
+                        shared.lost.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
             None,
         )
         .map_err(|error| OutputError::Device(error.to_string()))
+}
+
+/// Whether a stream's `error` means it plays or records no more, or no
+/// longer through the device it should: the device went, the system's
+/// default changed from the device it was opened as, or the sound server
+/// went away. Windows keeps such a stream on the old device.
+pub(crate) fn ends_stream(error: &cpal::Error) -> bool {
+    !matches!(
+        error.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
 }
 
 #[cfg(test)]
@@ -704,6 +740,7 @@ mod tests {
             clock,
             volume: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             rate: 1000,
             channels: 2,
         }

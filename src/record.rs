@@ -156,6 +156,8 @@ struct Shared {
     gain: AtomicU32,
     /// Recordings even out its level.
     leveled: AtomicBool,
+    /// The stream said it records no more, or not where it should.
+    lost: AtomicBool,
 }
 
 impl Shared {
@@ -165,16 +167,25 @@ impl Shared {
 
     /// Takes samples from the device, made as much louder as asked, held
     /// within full scale: notes their peaks, and keeps them for the
-    /// encoder while recording.
+    /// encoder while recording. A sample that's no number is taken as
+    /// silence: Windows may hand over a packet it marks as silent with
+    /// whatever its buffer held, and such a sample would leave the
+    /// call's sound cleaning silent for good.
     fn take(&self, samples: &[f32]) {
         let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
         let louder: Vec<f32>;
-        let samples = if gain == 1.0 {
+        let samples = if gain == 1.0 && samples.iter().all(|sample| sample.abs() <= 1.0) {
             samples
         } else {
             louder = samples
                 .iter()
-                .map(|sample| (sample * gain).clamp(-1.0, 1.0))
+                .map(|sample| {
+                    if sample.is_finite() {
+                        (sample * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect();
             &louder
         };
@@ -251,6 +262,16 @@ impl Microphone {
         })
     }
 
+    /// Takes `other`'s gain and leveling, as a microphone opened in place
+    /// of one that was [lost](SoundTap::lost).
+    pub(crate) fn set_like(&self, other: &Self) {
+        let (to, from) = (&self.shared, &other.shared);
+        to.gain
+            .store(from.gain.load(Ordering::Relaxed), Ordering::Relaxed);
+        to.leveled
+            .store(from.leveled.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// The device's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -266,6 +287,12 @@ impl Microphone {
     pub fn set_gain(&self, decibels: f32) {
         let factor = 10f32.powf(decibels / 20.0);
         self.shared.gain.store(factor.to_bits(), Ordering::Relaxed);
+    }
+
+    /// How much louder the sound is taken, as a factor.
+    #[cfg(test)]
+    pub(crate) fn gain(&self) -> f32 {
+        f32::from_bits(self.shared.gain.load(Ordering::Relaxed))
     }
 
     /// Whether recordings even out the sound's level, bringing quiet
@@ -420,6 +447,19 @@ impl SoundTap {
     pub fn end(&self) {
         *self.shared.waiting() = None;
     }
+
+    /// Whether the device went, or stopped being the system's default
+    /// that it was opened as: nothing more comes from it, and another
+    /// microphone has to be opened.
+    pub fn lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
+    }
+
+    /// Says the device went, as a stream's error would.
+    #[cfg(test)]
+    pub(crate) fn lose(&self) {
+        self.shared.lost.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Opens an input stream from `device`, or the default one: the stream,
@@ -479,6 +519,7 @@ fn open_stream(
         stop: AtomicBool::new(false),
         gain: AtomicU32::new(1.0f32.to_bits()),
         leveled: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
     });
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, config, &shared),
@@ -511,7 +552,15 @@ where
                     .collect();
                 callback.take(&samples);
             },
-            |error| eprintln!("plaa: sound input: {error}"),
+            {
+                let shared = shared.clone();
+                move |error| {
+                    eprintln!("plaa: sound input: {error}");
+                    if crate::audio::ends_stream(&error) {
+                        shared.lost.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
             None,
         )
         .map_err(|error| error.to_string())
@@ -625,9 +674,10 @@ mod tests {
 
     use super::{Shared, closing_silence, sound_time};
 
-    #[test]
-    fn sound_is_taken_louder_within_full_scale() {
-        let shared = Shared {
+    /// What a stereo device's callback shares while recording, taking
+    /// its sound `gain` times louder.
+    fn shared_taking(gain: f32) -> Shared {
+        Shared {
             rate: 48_000,
             channels: 2,
             peaks: (0..2).map(|_| AtomicU32::new(0)).collect(),
@@ -636,10 +686,36 @@ mod tests {
             recorded: AtomicU64::new(0),
             written: AtomicU64::new(0),
             stop: AtomicBool::new(false),
-            gain: AtomicU32::new(10f32.powf(20.0 / 20.0).to_bits()),
+            gain: AtomicU32::new(gain.to_bits()),
             leveled: AtomicBool::new(false),
-        };
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    /// Samples that are no number come out as silence, with the gain at
+    /// one or not, and the rest as they were.
+    #[test]
+    fn stray_samples_are_taken_as_silence_or_full_scale() {
+        for gain in [1.0, 2.0] {
+            let shared = shared_taking(gain);
+            let stray = [
+                f32::NAN,
+                0.25,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1e30,
+                -1e30,
+            ];
+            shared.take(&stray);
+            let taken: Vec<f32> = shared.waiting().take().unwrap().into_iter().collect();
+            assert_eq!(taken, [0.0, 0.25 * gain, 0.0, 0.0, 1.0, -1.0]);
+        }
+    }
+
+    #[test]
+    fn sound_is_taken_louder_within_full_scale() {
         // 20 dB louder: ten times, held at full scale.
+        let shared = shared_taking(10f32.powf(20.0 / 20.0));
         shared.take(&[0.01, -0.05, 0.2, -0.2]);
         let taken: Vec<f32> = shared.waiting().take().unwrap().into_iter().collect();
         let expected = [0.1, -0.5, 1.0, -1.0];

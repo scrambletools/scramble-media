@@ -65,6 +65,27 @@ impl FarEnd {
     }
 }
 
+/// The call's sound processing, cancelling the far end's echo when
+/// asked.
+fn processing(echo: bool) -> AudioProcessing {
+    let config = Config {
+        high_pass_filter: Some(HighPassFilter::default()),
+        echo_canceller: echo.then(EchoCanceller::default),
+        noise_suppression: Some(NoiseSuppression::default()),
+        gain_controller2: Some(GainController2 {
+            adaptive_digital: Some(AdaptiveDigital::default()),
+            ..GainController2::default()
+        }),
+        ..Config::default()
+    };
+    let mono = StreamConfig::new(SOUND_RATE, 1);
+    AudioProcessing::builder()
+        .config(config)
+        .capture_config(mono)
+        .render_config(mono)
+        .build()
+}
+
 /// Cleans the microphone's sound, mono at 48 kHz.
 pub(crate) struct Cleaner {
     processing: AudioProcessing,
@@ -80,23 +101,8 @@ pub(crate) struct Cleaner {
 impl Cleaner {
     /// A cleaner taking the echo of what `far` plays out, where given.
     pub(crate) fn new(far: Option<FarEnd>) -> Self {
-        let config = Config {
-            high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: far.is_some().then(EchoCanceller::default),
-            noise_suppression: Some(NoiseSuppression::default()),
-            gain_controller2: Some(GainController2 {
-                adaptive_digital: Some(AdaptiveDigital::default()),
-                ..GainController2::default()
-            }),
-            ..Config::default()
-        };
-        let mono = StreamConfig::new(SOUND_RATE, 1);
         Self {
-            processing: AudioProcessing::builder()
-                .config(config)
-                .capture_config(mono)
-                .render_config(mono)
-                .build(),
+            processing: processing(far.is_some()),
             far,
             far_rate: 0,
             far_resampler: None,
@@ -130,6 +136,11 @@ impl Cleaner {
                 .is_err()
             {
                 out.copy_from_slice(piece);
+            }
+            // A sample that's no number would leave the processing silent for good, so it starts anew.
+            if !out.iter().all(|sample| sample.is_finite()) {
+                self.processing = processing(self.far.is_some());
+                out.fill(0.0);
             }
         }
         self.near_waiting.drain(..whole);
@@ -265,5 +276,51 @@ mod tests {
             power(&sent[SOUND_RATE as usize..]) / power(&near[SOUND_RATE as usize..sent.len()]),
         );
         assert!(kept > -6.0, "the voice is {kept:.1} dB down");
+    }
+
+    /// Sound that's no number, between silences as when a call moves
+    /// between microphones, doesn't leave the cleaner silent: the voice
+    /// after it goes through.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "sonora stops a debug build on such sound")]
+    fn the_voice_goes_through_after_sound_that_is_no_number() {
+        let far = FarEnd::default();
+        let mut cleaner = Cleaner::new(Some(far.clone()));
+        let second = SOUND_RATE as usize;
+        // The far end talks throughout, and the microphone hears it 40 ms later, a fifth as loud.
+        let far_voice: Vec<f32> = voice(16, 5).iter().map(|sample| sample * 0.3).collect();
+        let delay = second / 25;
+        // A microphone that gives nothing, as one with none plugged in, and a second of no numbers.
+        let near: Vec<f32> = voice(16, 4)
+            .into_iter()
+            .enumerate()
+            .map(|(at, sample)| match at / second {
+                5 => f32::NAN,
+                4..10 => 0.0,
+                _ => sample,
+            })
+            .collect();
+        let mut sent = Vec::new();
+        for start in (0..near.len()).step_by(2 * PIECE) {
+            let range = start..start + 2 * PIECE;
+            let played: Vec<f32> = far_voice[range.clone()]
+                .iter()
+                .flat_map(|sample| [*sample; 2])
+                .collect();
+            far.played(&played, SOUND_RATE);
+            // The silent microphone hears no echo either.
+            let heard: Vec<f32> = range
+                .map(|at| match at / second {
+                    4..10 => near[at],
+                    _ => near[at] + at.checked_sub(delay).map_or(0.0, |at| far_voice[at] * 0.2),
+                })
+                .collect();
+            sent.extend(cleaner.clean(&heard));
+        }
+        let from = 12 * second;
+        let kept = decibels(power(&sent[from..]) / power(&near[from..sent.len()]));
+        assert!(sent.iter().all(|sample| sample.is_finite()));
+        // Without starting anew it would be no number, or silence.
+        assert!(kept > -10.0, "the voice after is {kept:.1} dB down");
     }
 }
