@@ -125,6 +125,71 @@ pub struct LivePicture {
     pub at: Option<Instant>,
 }
 
+/// Which colour a raw picture has: at half its width, and at its height
+/// (4:2:2) or half (4:2:0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    Yuv422,
+    Yuv420,
+}
+
+/// A live source's picture as it came, uncompressed: planes of a byte a
+/// sample, each row straight after the last. The colour planes are half
+/// the width, rounded up, and as [`Sampling`] says in height.
+#[derive(Debug, Clone)]
+pub struct LiveRaw {
+    pub width: u32,
+    pub height: u32,
+    pub sampling: Sampling,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+    /// The matrix its colours are in.
+    pub matrix: frame::Matrix,
+    /// Its values span 0 to 255 rather than 16 to 235.
+    pub full_range: bool,
+    /// When to show the whole picture, for raw video from the network its
+    /// last line's due time; none to show it as it comes. One that comes
+    /// later than this shows at once.
+    pub at: Option<Instant>,
+}
+
+impl LiveRaw {
+    /// Its planes in an FFmpeg picture with its colours said; none where a
+    /// plane is shorter than its size needs.
+    fn frame(&self) -> Option<ffmpeg::frame::Video> {
+        use ffmpeg::color::{Range, Space};
+        let pixel = match self.sampling {
+            Sampling::Yuv422 => ffmpeg::format::Pixel::YUV422P,
+            Sampling::Yuv420 => ffmpeg::format::Pixel::YUV420P,
+        };
+        let mut frame = ffmpeg::frame::Video::new(pixel, self.width, self.height);
+        for (plane, samples) in [&self.y, &self.cb, &self.cr].into_iter().enumerate() {
+            let width = frame.plane_width(plane) as usize;
+            let height = frame.plane_height(plane) as usize;
+            if samples.len() < width * height {
+                return None;
+            }
+            let stride = frame.stride(plane);
+            let rows = frame.data_mut(plane);
+            for (row, from) in samples.chunks_exact(width).take(height).enumerate() {
+                rows[row * stride..row * stride + width].copy_from_slice(from);
+            }
+        }
+        frame.set_color_space(match self.matrix {
+            frame::Matrix::Bt601 => Space::SMPTE170M,
+            frame::Matrix::Bt709 => Space::BT709,
+            frame::Matrix::Bt2020 => Space::BT2020NCL,
+        });
+        frame.set_color_range(if self.full_range {
+            Range::JPEG
+        } else {
+            Range::MPEG
+        });
+        Some(frame)
+    }
+}
+
 /// What a live source hands the player.
 #[derive(Debug)]
 pub enum LiveItem {
@@ -133,6 +198,9 @@ pub enum LiveItem {
     /// A picture to show as it is, as it comes: this side's own camera's,
     /// as a Mac gives it in a call.
     Ready(VideoFrame),
+    /// An uncompressed picture, shown at its due time with no decoder:
+    /// raw video from the network.
+    Raw(LiveRaw),
 }
 
 impl From<LivePicture> for LiveItem {
@@ -1238,8 +1306,8 @@ const LIVE_LOOK: Duration = Duration::from_millis(100);
 
 /// Shows a live source's pictures, with no sound, each when it is due on
 /// the clock, which runs from when the source opened: one late shows as
-/// soon as it is decoded, and one ready to show, as it comes, in place of
-/// any still waiting. It has no duration and cannot seek; paused, it lets
+/// soon as it is decoded, a raw one as it comes, and one ready to show,
+/// as it comes, in place of any still waiting. It has no duration and cannot seek; paused, it lets
 /// the pictures go, and plays on from the next key picture.
 fn read_live_video(
     source: &Source,
@@ -1308,13 +1376,17 @@ fn read_live_video(
         let picture = match pictures(LIVE_WAIT) {
             None => continue,
             Some(LiveItem::Coded(picture)) => picture,
-            Some(LiveItem::Ready(mut frame)) => {
+            Some(item @ (LiveItem::Ready(_) | LiveItem::Raw(_))) => {
                 if shared.clock.paused() {
                     continue;
                 }
                 // The window fits the first picture, and again pictures
                 // of another size; coded ones after these start afresh.
-                let size = (frame.width, frame.height);
+                let size = match &item {
+                    LiveItem::Ready(frame) => (frame.width, frame.height),
+                    LiveItem::Raw(raw) => (raw.width, raw.height),
+                    LiveItem::Coded(_) => continue,
+                };
                 if announced != Some(None) || ready_size != Some(size) {
                     let info = live_info(source, ffmpeg::codec::Id::RAWVIDEO, size);
                     tell(&info);
@@ -1327,11 +1399,17 @@ fn read_live_video(
                     need_key = true;
                 }
                 keep_clock();
-                let position = opened.elapsed().as_secs_f64();
-                frame.position = position;
-                frame.serial = shared.serial.load(Ordering::Relaxed);
-                shared.buffered.store(position.to_bits(), Ordering::Relaxed);
-                shared.video().push_live(frame);
+                match item {
+                    LiveItem::Ready(mut frame) => {
+                        let position = opened.elapsed().as_secs_f64();
+                        frame.position = position;
+                        frame.serial = shared.serial.load(Ordering::Relaxed);
+                        shared.buffered.store(position.to_bits(), Ordering::Relaxed);
+                        shared.video().push_live(frame);
+                    }
+                    LiveItem::Raw(raw) => show_raw(&raw, opened, shared),
+                    LiveItem::Coded(_) => {}
+                }
                 shared.wake();
                 continue;
             }
@@ -1393,6 +1471,39 @@ fn read_live_video(
         decoder.put(Item::Packet(serial, Span::WHOLE, packet));
     }
     stop(&mut decoder);
+}
+
+/// Queues `raw` to show at its due time, as the time since the source
+/// `opened`, waiting for room as a decoder does; one with none shows at
+/// once, in place of any waiting.
+fn show_raw(raw: &LiveRaw, opened: Instant, shared: &Arc<Shared>) {
+    let Some(frame) = raw.frame() else {
+        return;
+    };
+    let serial = shared.serial.load(Ordering::Relaxed);
+    let position = raw
+        .at
+        .unwrap_or_else(Instant::now)
+        .saturating_duration_since(opened)
+        .as_secs_f64();
+    let aspect = f64::from(raw.width) / f64::from(raw.height.max(1));
+    let Ok(picture) = VideoFrame::wrap(frame, serial, position, aspect, 0) else {
+        return;
+    };
+    shared.buffered.store(position.to_bits(), Ordering::Relaxed);
+    let mut video = shared.video();
+    if raw.at.is_none() {
+        video.push_live(picture);
+        return;
+    }
+    while video.is_full() && video.serial() == serial && !shared.stopping() {
+        video = shared
+            .video_room
+            .wait_timeout(video, Duration::from_millis(20))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    video.push(picture);
 }
 
 /// What opening a live source's decoder gives: its packet queue and thread, and the graphics card API it decodes on.
@@ -2726,6 +2837,94 @@ mod tests {
         assert!(
             asked > Instant::now() + Duration::from_millis(50),
             "it waits to be woken rather than looking again soon"
+        );
+    }
+
+    /// A raw picture with no due time shows at once, and one with a due
+    /// time when it is due, each as it is, planar in the colours it says.
+    #[test]
+    fn a_raw_live_picture_shows_when_it_is_due() {
+        crate::init();
+        let (sent, pictures) = mpsc::sync_channel(2);
+        let options = Options {
+            live_video: Some(LiveVideo::new(Box::new(move |timeout| {
+                pictures.recv_timeout(timeout).ok()
+            }))),
+            ..Options::default()
+        };
+        let player = Player::open(
+            Source::Live {
+                id: "raw".into(),
+                name: "Raw".into(),
+            },
+            options,
+            |_| {},
+        );
+        let started = Instant::now();
+        let shown_of_width = |width: u32, what: &str| loop {
+            if let Some(shown) = player.picture()
+                && shown.width == width
+            {
+                break shown;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{what} never showed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // 4:2:0 with no due time, in BT.601 at full range.
+        sent.send(LiveItem::Raw(LiveRaw {
+            width: 6,
+            height: 4,
+            sampling: Sampling::Yuv420,
+            y: vec![50; 24],
+            cb: vec![128; 6],
+            cr: vec![128; 6],
+            matrix: frame::Matrix::Bt601,
+            full_range: true,
+            at: None,
+        }))
+        .expect("the player takes pictures");
+        let shown = shown_of_width(6, "the picture with no due time");
+        assert_eq!(shown.plane_size(1), (3, 2));
+        assert_eq!(shown.colors.matrix, frame::Matrix::Bt601);
+        assert!(shown.colors.full_range);
+        // 4:2:2 due in 600 ms, in BT.709 at video range.
+        let due = Instant::now() + Duration::from_millis(600);
+        sent.send(LiveItem::Raw(LiveRaw {
+            width: 8,
+            height: 4,
+            sampling: Sampling::Yuv422,
+            y: vec![200; 32],
+            cb: vec![100; 16],
+            cr: vec![150; 16],
+            matrix: frame::Matrix::Bt709,
+            full_range: false,
+            at: Some(due),
+        }))
+        .expect("the player takes pictures");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            player.picture().is_some_and(|shown| shown.width == 6),
+            "the picture due later showed before it was due"
+        );
+        let shown = shown_of_width(8, "the picture due later");
+        assert!(
+            Instant::now() + Duration::from_millis(50) >= due,
+            "it showed early"
+        );
+        assert_eq!(shown.layout, frame::Layout::Planar8);
+        assert_eq!(shown.plane_size(1), (4, 4));
+        assert_eq!(shown.colors.matrix, frame::Matrix::Bt709);
+        assert!(!shown.colors.full_range);
+        assert_eq!(
+            (
+                shown.plane(0).0[0],
+                shown.plane(1).0[0],
+                shown.plane(2).0[0]
+            ),
+            (200, 100, 150)
         );
     }
 

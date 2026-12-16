@@ -38,11 +38,11 @@ pub mod web;
 pub use audio::{OutputDevice, output_devices};
 pub use decode::{Picture, same_language};
 pub use edit::{Clip, Edit, Feed, OWN, Other, Track, Transform};
-pub use frame::VideoFrame;
+pub use frame::{Matrix, VideoFrame};
 pub use info::MediaInfo;
 pub use player::{
-    Event, LiveCodec, LiveItem, LivePicture, LivePictures, LivePull, LiveSound, LiveVideo,
-    LiveWake, Options, Player, Quality, Source, Status,
+    Event, LiveCodec, LiveItem, LivePicture, LivePictures, LivePull, LiveRaw, LiveSound, LiveVideo,
+    LiveWake, Options, Player, Quality, Sampling, Source, Status,
 };
 pub use subtitle::SubtitlePicture;
 pub use thumbnails::{Thumbnail, Thumbnails};

@@ -716,7 +716,7 @@ unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
     }
 }
 
-/// FFmpeg's JPEG coding of a camera's pictures, on the session's queue.
+/// FFmpeg's JPEG coding of a camera's pictures, or their raw lines, on the session's queue.
 struct Jpegs(LowDelay);
 
 // SAFETY: FFmpeg's encoder and scaler may be used on any thread, one at a
@@ -724,8 +724,8 @@ struct Jpegs(LowDelay);
 unsafe impl Send for Jpegs {}
 
 /// A camera coded as its pictures come, for a call: as H.264 by
-/// VideoToolbox, with no FFmpeg between them, or as MJPEG by FFmpeg.
-/// Dropping it stops both.
+/// VideoToolbox, with no FFmpeg between them, or as MJPEG or raw
+/// pictures by FFmpeg. Dropping it stops both.
 pub(crate) struct Encoding {
     _session: Option<Session>,
     coder: Arc<Mutex<Option<Coder>>>,
@@ -734,10 +734,11 @@ pub(crate) struct Encoding {
 impl Encoding {
     /// Opens `camera` at most `size` big, at most `rate` pictures a
     /// second, coded in `coding` at about `bits` a second, handing
-    /// `picture` each access unit in Annex B or each JPEG with when its
-    /// picture was taken, and `shown`, if any, each picture as it comes,
-    /// for this side's own. The H.264 coder opens with the first picture,
-    /// at its size; JPEGs are `size` big.
+    /// `picture` each access unit in Annex B, each JPEG or each raw
+    /// picture's lines with when its picture was taken, and `shown`, if
+    /// any, each picture as it comes, for this side's own. The H.264 coder
+    /// opens with the first picture, at its size; JPEGs and raw pictures
+    /// are `size` big.
     pub(crate) fn open(
         camera: &Camera,
         coding: Coding,
@@ -763,11 +764,11 @@ impl Encoding {
                 {
                     (shown.lock().unwrap_or_else(PoisonError::into_inner))(frame);
                 }
-                if coding == Coding::Mjpeg {
+                if coding != Coding::H264 {
                     let Some(mut frame) = nv12_frame(pixels) else {
                         return;
                     };
-                    // Its matrix, which the JPEGs' BT.601 is made from.
+                    // Its matrix, which the JPEGs' BT.601 or raw pictures' BT.709 is made from.
                     frame.set_color_space(matrix_of(pixels));
                     frame.set_color_range(ffmpeg::color::Range::MPEG);
                     let mut jpegs = jpegs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -776,7 +777,7 @@ impl Encoding {
                         if *failed {
                             return;
                         }
-                        match LowDelay::open(Coding::Mjpeg, size, rate, bits) {
+                        match LowDelay::open(coding, size, rate, bits) {
                             Ok(opened) => *jpegs = Some(Jpegs(opened)),
                             Err(error) => {
                                 eprintln!("plaa: {error}");
