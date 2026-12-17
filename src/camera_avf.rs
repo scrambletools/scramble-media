@@ -46,20 +46,22 @@ use objc2_core_video::{
     kCVImageBufferYCbCrMatrixKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
-    kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_ProfileLevel,
+    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    kVTCompressionPropertyKey_PixelTransferProperties, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
-    kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
-    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    kVTPixelTransferPropertyKey_ScalingMode, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTScalingMode_Letterbox, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
 use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
-use crate::coded::{Coding, LowDelay};
+use crate::coded::{Coding, LowDelay, most_a_picture};
 use crate::frame::VideoFrame;
 
 /// macOS's NV12, video range, as cameras give it.
@@ -429,6 +431,33 @@ struct Out {
     picture: Mutex<Picture>,
     /// The moment presentation times count from.
     base: Instant,
+    /// The pictures' size and rate, which their level is checked against.
+    size: (u32, u32),
+    rate: u32,
+    /// The most octets a picture may take, [`most_a_picture`].
+    most: usize,
+    /// A picture was larger, so those after it are left out until a key
+    /// picture.
+    broken: AtomicBool,
+    /// The next picture coded is to be a key picture.
+    want_key: AtomicBool,
+    /// The first key picture's level was checked.
+    checked: AtomicBool,
+}
+
+impl Out {
+    fn new(picture: Picture, base: Instant, size: (u32, u32), rate: u32) -> Self {
+        Self {
+            picture: Mutex::new(picture),
+            base,
+            size,
+            rate,
+            most: most_a_picture(rate),
+            broken: AtomicBool::new(false),
+            want_key: AtomicBool::new(false),
+            checked: AtomicBool::new(false),
+        }
+    }
 }
 
 /// VideoToolbox coding a camera's pictures as H.264 with little delay: in
@@ -522,6 +551,21 @@ impl Coder {
                     kVTCompressionPropertyKey_AverageBitRate,
                     &NSNumber::numberWithUnsignedInteger(bits),
                 );
+                // No picture past its share of the reservation, a frame period's (BV-14).
+                let most = NSNumber::numberWithUnsignedInteger(most_a_picture(coder.rate));
+                let period = NSNumber::numberWithDouble(1.0 / f64::from(coder.rate.max(1)));
+                coder.set(
+                    kVTCompressionPropertyKey_DataRateLimits,
+                    &NSArray::from_slice(&[&*most, &*period]),
+                );
+                // A camera's pictures of another size or shape scaled into the session's, between black bars.
+                let scaling: &NSString =
+                    &*(kVTPixelTransferPropertyKey_ScalingMode as *const CFString).cast();
+                let letterbox: &AnyObject = &*(kVTScalingMode_Letterbox as *const CFString).cast();
+                coder.set(
+                    kVTCompressionPropertyKey_PixelTransferProperties,
+                    &NSDictionary::<NSString, AnyObject>::from_slices(&[scaling], &[letterbox]),
+                );
                 return Ok(coder);
             }
             Err(format!("VideoToolbox would not code H.264 (status {last})"))
@@ -588,14 +632,27 @@ impl Coder {
         let base = unsafe { (*self.out).base };
         let nanos =
             i64::try_from(at.saturating_duration_since(base).as_nanos()).unwrap_or(i64::MAX);
-        // SAFETY: a picture of the session's size, with its time in
-        // nanoseconds and a frame's duration.
+        // SAFETY: `out` lives as long as the session.
+        let key = unsafe { (*self.out).want_key.swap(false, Ordering::Relaxed) };
+        // SAFETY: a picture the session scales to its size, with its time
+        // in nanoseconds and a frame's duration, and where a key picture
+        // is wanted, VideoToolbox's option for one, a Foundation dictionary
+        // toll-free bridged to Core Foundation's.
         unsafe {
+            let force: &NSString =
+                &*(kVTEncodeFrameOptionKey_ForceKeyFrame as *const CFString).cast();
+            let yes = NSNumber::numberWithBool(true);
+            let yes: &AnyObject = &yes;
+            let options =
+                key.then(|| NSDictionary::<NSString, AnyObject>::from_slices(&[force], &[yes]));
+            let options: Option<&CFDictionary> = options
+                .as_deref()
+                .map(|options| &*(options as *const NSDictionary<NSString, AnyObject>).cast());
             let _ = self.session.encode_frame(
                 pixels,
                 CMTime::new(nanos, 1_000_000_000),
                 CMTime::new(1, self.rate.max(1) as i32),
-                None,
+                options,
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
@@ -630,9 +687,31 @@ unsafe extern "C-unwind" fn coded(
     unsafe {
         let out = &*refcon.cast::<Out>();
         let sample = &*sample;
-        let Some(data) = annex_b(sample) else {
+        let Some((data, key)) = annex_b(sample) else {
             return;
         };
+        // Over its share of the reservation, it would run into the next picture's time (BV-14); those after it need it, so they wait for a key picture, which the next is made.
+        if data.len() > out.most {
+            out.broken.store(true, Ordering::Relaxed);
+            out.want_key.store(true, Ordering::Relaxed);
+            return;
+        }
+        if !key && out.broken.load(Ordering::Relaxed) {
+            return;
+        }
+        if key {
+            out.broken.store(false, Ordering::Relaxed);
+            let (width, height) = out.size;
+            if !out.checked.swap(true, Ordering::Relaxed)
+                && let Some(sps) = crate::h264::sps(&data)
+                && !sps.basic_video_at(width, height, out.rate)
+            {
+                eprintln!(
+                    "plaa: VideoToolbox coded {sps:?}, not Constrained Baseline at the level {width}x{height} at {} a second needs",
+                    out.rate
+                );
+            }
+        }
         let time = sample.presentation_time_stamp();
         let nanos = if time.timescale > 0 {
             (i128::from(time.value) * 1_000_000_000 / i128::from(time.timescale)).max(0) as u64
@@ -646,11 +725,12 @@ unsafe extern "C-unwind" fn coded(
 }
 
 /// A coded sample's access unit in Annex B, the parameter sets before a
-/// key picture's, from the lengths VideoToolbox puts before each NAL unit.
+/// key picture's, from the lengths VideoToolbox puts before each NAL unit,
+/// and whether it holds a key picture.
 ///
 /// # Safety
 /// `sample` must be VideoToolbox's, of H.264.
-unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
+unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<(Vec<u8>, bool)> {
     // SAFETY: the sample's data and format description, read as Core
     // Media documents them.
     unsafe {
@@ -712,7 +792,7 @@ unsafe fn annex_b(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
             out.extend_from_slice(&START_CODE);
             out.extend_from_slice(unit);
         }
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some((out, key))
     }
 }
 
@@ -736,9 +816,9 @@ impl Encoding {
     /// second, coded in `coding` at about `bits` a second, handing
     /// `picture` each access unit in Annex B, each JPEG or each raw
     /// picture's lines with when its picture was taken, and `shown`, if
-    /// any, each picture as it comes, for this side's own. The H.264 coder
-    /// opens with the first picture, at its size; JPEGs and raw pictures
-    /// are `size` big.
+    /// any, each picture as it comes, for this side's own. Pictures of
+    /// each coding are `size` big, a camera's of another size scaled into
+    /// it with their shape kept.
     pub(crate) fn open(
         camera: &Camera,
         coding: Coding,
@@ -748,10 +828,7 @@ impl Encoding {
         picture: impl FnMut(Vec<u8>, Instant) + Send + 'static,
         shown: Option<Shown>,
     ) -> Result<Self, String> {
-        let out = Arc::new(Out {
-            picture: Mutex::new(Box::new(picture)),
-            base: Instant::now(),
-        });
+        let out = Arc::new(Out::new(Box::new(picture), Instant::now(), size, rate));
         let coder: Arc<Mutex<Option<Coder>>> = Arc::new(Mutex::new(None));
         let failed = Arc::new(Mutex::new(false));
         let shown = shown.map(Mutex::new);
@@ -799,11 +876,7 @@ impl Encoding {
                     if *failed {
                         return;
                     }
-                    let shape = (
-                        CVPixelBufferGetWidth(pixels) as u32,
-                        CVPixelBufferGetHeight(pixels) as u32,
-                    );
-                    match Coder::open(shape, rate, bits, &out) {
+                    match Coder::open(size, rate, bits, &out) {
                         Ok(opened) => *coder = Some(opened),
                         Err(error) => {
                             eprintln!("plaa: {error}");
@@ -847,14 +920,16 @@ mod tests {
     fn a_call_is_coded_in_constrained_baseline() {
         let units = Arc::new(Mutex::new(Vec::new()));
         let kept = units.clone();
-        let out = Arc::new(Out {
-            picture: Mutex::new(Box::new(move |unit, _| {
+        let out = Arc::new(Out::new(
+            Box::new(move |unit, _| {
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(unit);
-            })),
-            base: Instant::now(),
-        });
+            }),
+            Instant::now(),
+            (1280, 720),
+            30,
+        ));
         let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
             Ok(coder) => coder,
             Err(error) => {
@@ -889,14 +964,16 @@ mod tests {
         let units = Arc::new(Mutex::new(Vec::new()));
         let kept = units.clone();
         let base = Instant::now();
-        let out = Arc::new(Out {
-            picture: Mutex::new(Box::new(move |unit, _| {
+        let out = Arc::new(Out::new(
+            Box::new(move |unit, _| {
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(unit);
-            })),
+            }),
             base,
-        });
+            (1280, 720),
+            30,
+        ));
         let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
             Ok(coder) => coder,
             Err(error) => {
@@ -941,19 +1018,130 @@ mod tests {
         );
     }
 
+    /// An NV12 picture `width` by `height`, all of luma `luma` and no colour.
+    fn filled(width: usize, height: usize, luma: u8) -> CFRetained<CVPixelBuffer> {
+        let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
+        // SAFETY: an NV12 buffer made here, locked while each plane is
+        // written, as many rows as it has, each as far apart as it says.
+        unsafe {
+            let status =
+                CVPixelBufferCreate(None, width, height, NV12, None, NonNull::from(&mut pixels));
+            assert_eq!(status, 0);
+            let pixels = CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"));
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&pixels, CVPixelBufferLockFlags::empty()),
+                0
+            );
+            for (plane, value) in [(0, luma), (1, 128)] {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&pixels, plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&pixels, plane);
+                let rows = CVPixelBufferGetHeightOfPlane(&pixels, plane);
+                assert!(!base.is_null());
+                ptr::write_bytes(base, value, stride * rows);
+            }
+            CVPixelBufferUnlockBaseAddress(&pixels, CVPixelBufferLockFlags::empty());
+            pixels
+        }
+    }
+
+    /// The access units a test's coder hands over.
+    type Units = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// A coder at 720p30 for tests, and the access units it hands over.
+    fn test_coder() -> Option<(Arc<Out>, Coder, Units)> {
+        let units = Arc::new(Mutex::new(Vec::new()));
+        let kept = units.clone();
+        let out = Arc::new(Out::new(
+            Box::new(move |unit, _| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(unit);
+            }),
+            Instant::now(),
+            (1280, 720),
+            30,
+        ));
+        match Coder::open((1280, 720), 30, 4_000_000, &out) {
+            Ok(coder) => Some((out, coder, units)),
+            Err(error) => {
+                eprintln!("no VideoToolbox H.264 here to test with: {error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn a_4_3_camera_is_coded_at_720p_between_bars_at_the_sides() {
+        let Some((_out, coder, units)) = test_coder() else {
+            return;
+        };
+        for _ in 0..5 {
+            coder.code(&filled(640, 480, 200), Instant::now());
+        }
+        // SAFETY: the session is open.
+        unsafe {
+            coder.session.complete_frames(kCMTimeInvalid);
+        }
+        let units = units.lock().unwrap_or_else(PoisonError::into_inner);
+        let picture = crate::coded::first_decoded(&units).expect("a decoded picture");
+        assert_eq!((picture.width(), picture.height()), (1280, 720));
+        // 4:3 in 720 lines is 960 wide, between bars 160 wide.
+        let row = &picture.data(0)[360 * picture.stride(0)..];
+        assert!(row[640] > 150, "the middle is {}", row[640]);
+        assert!(row[40] < 40, "the left bar is {}", row[40]);
+        assert!(row[1240] < 40, "the right bar is {}", row[1240]);
+    }
+
+    #[test]
+    fn after_a_picture_left_out_the_next_is_a_key() {
+        let Some((out, coder, units)) = test_coder() else {
+            return;
+        };
+        let code = |count: usize| {
+            for _ in 0..count {
+                coder.code(&filled(1280, 720, 100), Instant::now());
+            }
+            // SAFETY: the session is open.
+            unsafe {
+                coder.session.complete_frames(kCMTimeInvalid);
+            }
+        };
+        let is_key = |index: usize| {
+            units
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(index)
+                .map(|unit| crate::h264::sps(unit).is_some())
+        };
+        code(3);
+        let first = units.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert!(first > 0, "nothing coded");
+        // Not asked for, the next picture is no key, though the session was flushed.
+        code(3);
+        assert_eq!(is_key(first), Some(false));
+        let before = units.lock().unwrap_or_else(PoisonError::into_inner).len();
+        // As the callback leaves it after a picture too large.
+        out.broken.store(true, Ordering::Relaxed);
+        out.want_key.store(true, Ordering::Relaxed);
+        code(3);
+        assert_eq!(is_key(before), Some(true), "the picture after one left out");
+    }
+
     /// The colours the H.264 of five pictures says, a session's for the
     /// size made, each picture given the matrix `matrix` where it says one.
     fn coded_colours(matrix: Option<&CFString>) -> Option<ffmpeg::frame::Video> {
         let units = Arc::new(Mutex::new(Vec::new()));
         let kept = units.clone();
-        let out = Arc::new(Out {
-            picture: Mutex::new(Box::new(move |unit, _| {
+        let out = Arc::new(Out::new(
+            Box::new(move |unit, _| {
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(unit);
-            })),
-            base: Instant::now(),
-        });
+            }),
+            Instant::now(),
+            (1280, 720),
+            30,
+        ));
         let coder = match Coder::open((1280, 720), 30, 4_000_000, &out) {
             Ok(coder) => coder,
             Err(error) => {

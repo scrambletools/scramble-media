@@ -196,9 +196,16 @@ pub(crate) struct LowDelay {
     count: i64,
     /// When the last key picture was coded, for the next a second after.
     last_key: Option<Instant>,
-    /// The most a JPEG may take; one larger is left out, which costs only
-    /// that picture, while the rate control comes down to it.
+    /// A frame period, by which the next key picture comes early so that
+    /// none comes more than a second after the last.
+    frame: Duration,
+    /// The most a picture may take; one larger is left out, which costs a
+    /// JPEG only that picture while the rate control comes down to it,
+    /// and H.264 the pictures after it until a key picture.
     most: Option<usize>,
+    /// An H.264 picture was left out, so those after it are too, until a
+    /// key picture.
+    broken: bool,
 }
 
 /// The longest between two key pictures, however few pictures come.
@@ -317,7 +324,9 @@ impl LowDelay {
                     packet: ffmpeg::Packet::empty(),
                     count: 0,
                     last_key: None,
+                    frame: Duration::ZERO,
                     most: None,
+                    broken: false,
                 });
             }
         };
@@ -401,8 +410,9 @@ impl LowDelay {
                         packet: ffmpeg::Packet::empty(),
                         count: 0,
                         last_key: None,
-                        most: (coding == Coding::Mjpeg)
-                            .then(|| most_a_picture(rate.unsigned_abs())),
+                        frame: Duration::from_secs(1) / rate.unsigned_abs(),
+                        most: Some(most_a_picture(rate.unsigned_abs())),
+                        broken: false,
                     });
                 }
                 Err(error) => last = format!("{name}: {error}"),
@@ -423,11 +433,11 @@ impl LowDelay {
         };
         picture.set_pts(Some(self.count));
         self.count += 1;
-        // A key picture a second after the last, where the encoder's own count of pictures would wait longer.
+        // A key picture a frame short of a second after the last, where the encoder's own count of pictures would wait longer.
         let now = Instant::now();
         let key = self
             .last_key
-            .is_none_or(|last| now.duration_since(last) >= KEY_EVERY);
+            .is_none_or(|last| now.duration_since(last) + self.frame >= KEY_EVERY);
         if key {
             self.last_key = Some(now);
         }
@@ -508,18 +518,30 @@ impl LowDelay {
     }
 
     /// The access units the encoder has ready, each with whether it holds
-    /// a key picture; none of a JPEG larger than [`Self::most`].
+    /// a key picture; none larger than [`Self::most`], and after an H.264
+    /// one that was, none until a key picture, which the next picture is
+    /// made.
     fn units(&mut self) -> Vec<(Vec<u8>, bool)> {
         let mut units = Vec::new();
         let Some(encoder) = self.encoder.as_mut() else {
             return units;
         };
         while encoder.receive_packet(&mut self.packet).is_ok() {
-            if let Some(data) = self.packet.data()
-                && self.most.is_none_or(|most| data.len() <= most)
-            {
-                units.push((data.to_vec(), self.packet.is_key()));
+            let Some(data) = self.packet.data() else {
+                continue;
+            };
+            let key = self.packet.is_key();
+            // Over its share of the reservation, it would run into the next picture's time (BV-14).
+            if self.most.is_some_and(|most| data.len() > most) {
+                self.broken = true;
+                self.last_key = None;
+                continue;
             }
+            if self.broken && !key {
+                continue;
+            }
+            self.broken = false;
+            units.push((data.to_vec(), key));
         }
         units
     }
@@ -1046,6 +1068,54 @@ mod tests {
                 "{coding:?}: a picture of {largest} octets, past {most}"
             );
         }
+    }
+
+    #[test]
+    fn an_h264_picture_too_large_is_left_out_and_the_next_is_a_key() {
+        crate::init();
+        let open = || LowDelay::open(Coding::H264, (1280, 720), 30, 4_000_000);
+        let flat = || black(ffmpeg::format::Pixel::YUV420P, (320, 180));
+        let Ok(mut plain) = open() else {
+            eprintln!("no H.264 encoder here to test with");
+            return;
+        };
+        let mut plain_units = plain.code(&flat());
+        plain_units.extend(plain.finish());
+        let key_size = plain_units.first().map_or(0, |(unit, _)| unit.len());
+        assert!(key_size > 0, "a plain picture coded nothing");
+        // Noise then plain pictures a frame apart, as a camera gives them, so that VideoToolbox, which gives each back late, hands some over before the next comes.
+        let run = |most: Option<usize>| {
+            let mut coder = open().expect("it opened before");
+            coder.most = most;
+            let mut steps = vec![coder.code(&noise(1, 320, 180))];
+            for _ in 0..10 {
+                std::thread::sleep(coder.frame);
+                steps.push(coder.code(&flat()));
+            }
+            steps.push(coder.finish());
+            let sizes: Vec<Vec<(usize, bool)>> = steps
+                .iter()
+                .map(|step| step.iter().map(|(unit, key)| (unit.len(), *key)).collect())
+                .collect();
+            (steps.concat(), sizes)
+        };
+        // With no most, the encoder makes no key picture of its own after the first.
+        let (control, control_sizes) = run(None);
+        assert_eq!(
+            control.iter().filter(|(_, key)| *key).count(),
+            1,
+            "{control_sizes:?}"
+        );
+        // Room for a plain key picture, not for one of noise: the noise goes, and the pictures
+        // the encoder held until then, and the next picture coded is a key.
+        let most = key_size * 4;
+        let (units, sizes) = run(Some(most));
+        assert!(
+            units.first().is_some_and(|(_, key)| *key),
+            "the next picture went as no key: {sizes:?}"
+        );
+        assert!(units.len() >= 5, "{sizes:?}");
+        assert!(units.iter().all(|(unit, _)| unit.len() <= most));
     }
 
     #[test]
