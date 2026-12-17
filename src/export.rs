@@ -365,7 +365,7 @@ pub(crate) fn candidates(format: Format) -> Vec<Encoder> {
 }
 
 /// Whether this system's FFmpeg has what a GIF needs besides its
-/// encoder: the muxer, and the filters making each picture's palette.
+/// encoder: the muxer, and the filters making its palette.
 fn gif_parts() -> bool {
     crate::init();
     ffi::has_muxer("gif")
@@ -659,12 +659,10 @@ pub(crate) fn picture_filters(transform: Transform, size: (u32, u32), format: Pi
 }
 
 /// The last filters before an encoder taking `format`: square pixels in
-/// that format, or for a palette, one made for each picture.
+/// that format, or for a palette, in the colors [`Palette`] takes.
 pub(crate) fn encoder_filters(format: Pixel) -> String {
     if format == Pixel::PAL8 {
-        return "setsar=1,split[all][some];[some]palettegen=stats_mode=single[palette];\
-                [all][palette]paletteuse=new=1"
-            .to_owned();
+        return "setsar=1,format=bgra".to_owned();
     }
     format!(
         "format={},setsar=1",
@@ -672,6 +670,209 @@ pub(crate) fn encoder_filters(format: Pixel) -> String {
             .descriptor()
             .map_or("yuv420p", |descriptor| descriptor.name())
     )
+}
+
+/// How a GIF's pictures are mapped to its palette: ordered dithering,
+/// which stays put from one picture to the next, so the gif encoder can
+/// leave out what has not changed.
+const GIF_DITHER: &str = "paletteuse=dither=bayer:bayer_scale=3";
+
+/// One palette for a whole GIF, which keeps it smaller than a palette
+/// for each picture. The edit is read twice: the first time gathers the
+/// colors of every picture, the second maps each picture to the palette
+/// made from them.
+pub(crate) struct Palette {
+    graph: Option<ffmpeg::filter::Graph>,
+    made: Option<ffmpeg::frame::Video>,
+}
+
+impl Palette {
+    pub fn new() -> Self {
+        Self {
+            graph: None,
+            made: None,
+        }
+    }
+
+    /// Takes a picture, in `base`: while gathering, only its colors;
+    /// after, it hands back the pictures mapped to the palette so far.
+    pub fn take(
+        &mut self,
+        frame: &ffmpeg::frame::Video,
+        base: ffmpeg::Rational,
+    ) -> Result<Vec<ffmpeg::frame::Video>, ExportError> {
+        if self.graph.is_none() {
+            self.graph = Some(self.build(frame, base)?);
+        }
+        if let Some(graph) = &mut self.graph
+            && let Some(mut source) = graph.get("in")
+        {
+            source.source().add(frame).map_err(failed)?;
+        }
+        if self.made.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self.ready())
+    }
+
+    /// Ends a reading of the edit: the first makes the palette, and the
+    /// second hands back the last pictures mapped to it.
+    pub fn end(&mut self) -> Result<Vec<ffmpeg::frame::Video>, ExportError> {
+        if let Some(graph) = &mut self.graph
+            && let Some(mut source) = graph.get("in")
+        {
+            let _ = source.source().flush();
+        }
+        if self.made.is_some() {
+            let ready = self.ready();
+            self.graph = None;
+            return Ok(ready);
+        }
+        let Some(mut graph) = self.graph.take() else {
+            return Ok(Vec::new());
+        };
+        let mut palette = ffmpeg::frame::Video::empty();
+        let made = graph
+            .get("out")
+            .is_some_and(|mut sink| sink.sink().frame(&mut palette).is_ok());
+        if !made {
+            return Err(failed("no palette was made for the GIF"));
+        }
+        self.made = Some(palette);
+        Ok(Vec::new())
+    }
+
+    /// Whether the palette is made, and pictures are now encoded.
+    pub fn is_made(&self) -> bool {
+        self.made.is_some()
+    }
+
+    fn ready(&mut self) -> Vec<ffmpeg::frame::Video> {
+        let mut ready = Vec::new();
+        let Some(graph) = &mut self.graph else {
+            return ready;
+        };
+        let mut mapped = ffmpeg::frame::Video::empty();
+        while let Some(mut sink) = graph.get("out")
+            && sink.sink().frame(&mut mapped).is_ok()
+        {
+            ready.push(std::mem::replace(
+                &mut mapped,
+                ffmpeg::frame::Video::empty(),
+            ));
+        }
+        ready
+    }
+
+    /// The graph gathering colors, or once the palette is made, the one
+    /// mapping pictures like `frame` to it.
+    fn build(
+        &self,
+        frame: &ffmpeg::frame::Video,
+        base: ffmpeg::Rational,
+    ) -> Result<ffmpeg::filter::Graph, ExportError> {
+        let source = |width: u32, height: u32| {
+            format!(
+                "video_size={width}x{height}:pix_fmt=bgra:time_base={}/{}:pixel_aspect=1/1",
+                base.numerator(),
+                base.denominator().max(1),
+            )
+        };
+        let mut graph = ffmpeg::filter::Graph::new();
+        let buffer = ffmpeg::filter::find("buffer").ok_or_else(|| failed("no buffer filter"))?;
+        let sink =
+            ffmpeg::filter::find("buffersink").ok_or_else(|| failed("no buffersink filter"))?;
+        graph
+            .add(&buffer, "in", &source(frame.width(), frame.height()))
+            .map_err(failed)?;
+        graph.add(&sink, "out", "").map_err(failed)?;
+        let Some(palette) = &self.made else {
+            graph
+                .output("in", 0)
+                .and_then(|parser| parser.input("out", 0))
+                .and_then(|parser| parser.parse("palettegen=stats_mode=full"))
+                .map_err(failed)?;
+            graph.validate().map_err(failed)?;
+            return Ok(graph);
+        };
+        graph
+            .add(
+                &buffer,
+                "palette",
+                &source(palette.width(), palette.height()),
+            )
+            .map_err(failed)?;
+        graph
+            .output("in", 0)
+            .and_then(|parser| parser.output("palette", 0))
+            .and_then(|parser| parser.input("out", 0))
+            .and_then(|parser| parser.parse(&format!("[in][palette]{GIF_DITHER}[out]")))
+            .map_err(failed)?;
+        graph.validate().map_err(failed)?;
+        // The palette holds from the first picture on.
+        let mut palette = palette.clone();
+        palette.set_pts(frame.pts());
+        if let Some(mut source) = graph.get("palette") {
+            source.source().add(&palette).map_err(failed)?;
+            let _ = source.source().flush();
+        }
+        Ok(graph)
+    }
+}
+
+/// Encodes `frame` and writes what the encoder has ready as stream
+/// `index`, each packet lasting `duration` where it does not say; a GIF's
+/// pictures go through its palette first.
+pub(crate) fn encode(
+    encoder: &mut VideoEncoder,
+    palette: Option<&mut Palette>,
+    frame: ffmpeg::frame::Video,
+    output: &mut Output,
+    (index, duration): (usize, i64),
+) -> Result<(), ExportError> {
+    let base = encoder.encoder.time_base();
+    let frames = match palette {
+        Some(palette) => palette.take(&frame, base)?,
+        None => vec![frame],
+    };
+    for frame in frames {
+        send(encoder, frame, output, (index, duration))?;
+    }
+    Ok(())
+}
+
+/// Lets the last pictures out of a GIF's palette, then the encoder.
+pub(crate) fn finish(
+    encoder: &mut VideoEncoder,
+    palette: Option<&mut Palette>,
+    output: &mut Output,
+    (index, duration): (usize, i64),
+) -> Result<(), ExportError> {
+    if let Some(palette) = palette {
+        for frame in palette.end()? {
+            send(encoder, frame, output, (index, duration))?;
+        }
+    }
+    let _ = encoder.encoder.send_eof();
+    let base = encoder.encoder.time_base();
+    output.drain(&mut encoder.encoder, index, base, duration)
+}
+
+fn send(
+    encoder: &mut VideoEncoder,
+    frame: ffmpeg::frame::Video,
+    output: &mut Output,
+    (index, duration): (usize, i64),
+) -> Result<(), ExportError> {
+    let frame = match &encoder.frames {
+        Some(frames) => frames
+            .upload(&frame)
+            .ok_or_else(|| failed("copying a picture to the graphics card"))?,
+        None => frame,
+    };
+    encoder.encoder.send_frame(&frame).map_err(failed)?;
+    let base = encoder.encoder.time_base();
+    output.drain(&mut encoder.encoder, index, base, duration)
 }
 
 /// Leaves out pictures closer together than a GIF holds: of those in each
@@ -795,6 +996,7 @@ struct VideoSide {
     filters: String,
     frame_duration: f64,
     thinning: Option<Thinning>,
+    palette: Option<Palette>,
     last: Option<f64>,
 }
 
@@ -906,73 +1108,92 @@ fn run(
 
     let mut packet = ffmpeg::Packet::empty();
     let mut reported = Instant::now();
-    let mut done = 0.0;
-    for span in &spans {
-        if span.from.is_finite() {
-            let timestamp = ((span.from + start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
-            input.seek(timestamp, ..timestamp).map_err(failed)?;
+    // A GIF reads the edit twice, the first time for its palette.
+    let readings = if video.as_ref().is_some_and(VideoSide::gathering) {
+        2
+    } else {
+        1
+    };
+    debug_assert!(
+        readings == 1 || audio.is_none(),
+        "sound would be read twice"
+    );
+    for reading in 0..readings {
+        if reading > 0 {
+            if let Some(side) = &mut video {
+                side.gathered(&mut output)?;
+            }
+            input = ffmpeg::format::input(&job.source).map_err(failed)?;
         }
-        let playing: Vec<usize> = video
-            .iter()
-            .map(|side| side.stream)
-            .chain(audio.iter().map(|side| side.stream))
-            .collect();
-        let mut passed: Vec<usize> = Vec::new();
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err(ExportError::Cancelled);
+        let mut done = 0.0;
+        for span in &spans {
+            if span.from.is_finite() {
+                let timestamp = ((span.from + start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+                input.seek(timestamp, ..timestamp).map_err(failed)?;
             }
-            match packet.read(&mut input) {
-                Ok(()) => {}
-                Err(ffmpeg::Error::Eof) => break,
-                Err(ffmpeg::Error::InvalidData) => continue,
-                Err(error) => return Err(failed(error)),
-            }
-            let index = packet.stream();
-            if !playing.contains(&index) {
-                continue;
-            }
-            // Past the part's end, as the player reads it.
-            if let Some((seconds, decoding)) = order(&input, &packet, start) {
-                let margin = if decoding { 0.0 } else { 1.0 };
-                if seconds >= span.to + margin {
-                    if seconds >= span.to + 3.0 {
-                        passed = playing.clone();
-                    } else if !passed.contains(&index) {
-                        passed.push(index);
-                    }
-                    if playing.iter().all(|stream| passed.contains(stream)) {
-                        break;
-                    }
+            let playing: Vec<usize> = video
+                .iter()
+                .map(|side| side.stream)
+                .chain(audio.iter().map(|side| side.stream))
+                .collect();
+            let mut passed: Vec<usize> = Vec::new();
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                match packet.read(&mut input) {
+                    Ok(()) => {}
+                    Err(ffmpeg::Error::Eof) => break,
+                    Err(ffmpeg::Error::InvalidData) => continue,
+                    Err(error) => return Err(failed(error)),
+                }
+                let index = packet.stream();
+                if !playing.contains(&index) {
                     continue;
                 }
-            }
-            if let Some(side) = video.as_mut().filter(|side| side.stream == index) {
-                if side.decoder.send_packet(&packet).is_ok() {
+                // Past the part's end, as the player reads it.
+                if let Some((seconds, decoding)) = order(&input, &packet, start) {
+                    let margin = if decoding { 0.0 } else { 1.0 };
+                    if seconds >= span.to + margin {
+                        if seconds >= span.to + 3.0 {
+                            passed = playing.clone();
+                        } else if !passed.contains(&index) {
+                            passed.push(index);
+                        }
+                        if playing.iter().all(|stream| passed.contains(stream)) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if let Some(side) = video.as_mut().filter(|side| side.stream == index) {
+                    if side.decoder.send_packet(&packet).is_ok() {
+                        side.receive(span, start, &mut output, &mut done)?;
+                    }
+                } else if let Some(side) = audio.as_mut().filter(|side| side.stream == index)
+                    && side.decoder.send_packet(&packet).is_ok()
+                {
                     side.receive(span, start, &mut output, &mut done)?;
                 }
-            } else if let Some(side) = audio.as_mut().filter(|side| side.stream == index)
-                && side.decoder.send_packet(&packet).is_ok()
-            {
+                if reported.elapsed() >= Duration::from_millis(250) && total > 0.0 {
+                    reported = Instant::now();
+                    let read = (reading as f64 + done / total) / readings as f64;
+                    events(ExportEvent::Progress(read.clamp(0.0, 1.0)));
+                }
+            }
+            // What the decoders still hold of this part.
+            if let Some(side) = &mut video {
+                let _ = side.decoder.send_eof();
                 side.receive(span, start, &mut output, &mut done)?;
+                side.decoder.flush();
+                side.last = None;
             }
-            if reported.elapsed() >= Duration::from_millis(250) && total > 0.0 {
-                reported = Instant::now();
-                events(ExportEvent::Progress((done / total).clamp(0.0, 1.0)));
+            if let Some(side) = &mut audio {
+                let _ = side.decoder.send_eof();
+                side.receive(span, start, &mut output, &mut done)?;
+                side.decoder.flush();
+                side.cursor = None;
             }
-        }
-        // What the decoders still hold of this part.
-        if let Some(side) = &mut video {
-            let _ = side.decoder.send_eof();
-            side.receive(span, start, &mut output, &mut done)?;
-            side.decoder.flush();
-            side.last = None;
-        }
-        if let Some(side) = &mut audio {
-            let _ = side.decoder.send_eof();
-            side.receive(span, start, &mut output, &mut done)?;
-            side.decoder.flush();
-            side.cursor = None;
         }
     }
     if let Some(side) = &mut video {
@@ -1045,6 +1266,8 @@ pub(crate) struct PictureOut {
     /// For a format holding fewer pictures a second than the file, which
     /// to leave out.
     pub thinning: Option<Thinning>,
+    /// A GIF's one palette.
+    pub palette: Option<Palette>,
     /// How the stream's pictures are turned: the edit's way after their
     /// own.
     pub shown: Transform,
@@ -1157,6 +1380,7 @@ pub(crate) fn picture_out(
         size,
         frame_duration,
         thinning: (job.format == Format::Gif).then(|| Thinning::new(frame_duration, GIF_RATE)),
+        palette: (job.format == Format::Gif).then(Palette::new),
         shown,
     })
 }
@@ -1196,6 +1420,7 @@ fn video_side(
         filters,
         frame_duration: out.frame_duration,
         thinning: out.thinning,
+        palette: out.palette,
         last: None,
     })
 }
@@ -1289,47 +1514,80 @@ impl VideoSide {
         Ok(graph)
     }
 
-    /// Encodes what the graph has ready.
-    fn pull(&mut self, output: &mut Output) -> Result<(), ExportError> {
-        let Some(graph) = &mut self.graph else {
-            return Ok(());
-        };
+    /// How long each packet lasts that does not say, in the encoder's
+    /// time base.
+    fn packet_duration(&self) -> i64 {
         let base = self.encoder.encoder.time_base();
         let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
             thinning.shown_for(self.frame_duration)
         });
-        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
+        (shown_for / f64::from(base)).round().max(1.0) as i64
+    }
+
+    /// Encodes what the graph has ready.
+    fn pull(&mut self, output: &mut Output) -> Result<(), ExportError> {
+        let duration = self.packet_duration();
+        let Some(graph) = &mut self.graph else {
+            return Ok(());
+        };
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
             && sink.sink().frame(&mut filtered).is_ok()
         {
-            let frame = match &self.encoder.frames {
-                Some(frames) => frames
-                    .upload(&filtered)
-                    .ok_or_else(|| failed("copying a picture to the graphics card"))?,
-                None => std::mem::replace(&mut filtered, ffmpeg::frame::Video::empty()),
-            };
-            self.encoder.encoder.send_frame(&frame).map_err(failed)?;
-            output.drain(&mut self.encoder.encoder, self.output, base, duration)?;
+            let frame = std::mem::replace(&mut filtered, ffmpeg::frame::Video::empty());
+            encode(
+                &mut self.encoder,
+                self.palette.as_mut(),
+                frame,
+                output,
+                (self.output, duration),
+            )?;
         }
         Ok(())
     }
 
-    /// Lets the last pictures out of the graph and the encoder.
-    fn finish(&mut self, output: &mut Output) -> Result<(), ExportError> {
+    /// Lets the pictures still in the graph out.
+    fn flush(&mut self, output: &mut Output) -> Result<(), ExportError> {
         if let Some(graph) = &mut self.graph
             && let Some(mut source) = graph.get("in")
         {
             let _ = source.source().flush();
         }
-        self.pull(output)?;
-        let _ = self.encoder.encoder.send_eof();
-        let base = self.encoder.encoder.time_base();
-        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
-            thinning.shown_for(self.frame_duration)
-        });
-        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
-        output.drain(&mut self.encoder.encoder, self.output, base, duration)
+        self.pull(output)
+    }
+
+    /// Whether the edit is still to be read for a GIF's palette.
+    fn gathering(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| !palette.is_made())
+    }
+
+    /// Makes a GIF's palette from the pictures read, and starts again
+    /// from the first picture to encode them.
+    fn gathered(&mut self, output: &mut Output) -> Result<(), ExportError> {
+        self.flush(output)?;
+        if let Some(palette) = &mut self.palette {
+            palette.end()?;
+        }
+        self.graph = None;
+        self.last = None;
+        self.thinning = self
+            .thinning
+            .map(|_| Thinning::new(self.frame_duration, GIF_RATE));
+        Ok(())
+    }
+
+    /// Lets the last pictures out of the graph and the encoder.
+    fn finish(&mut self, output: &mut Output) -> Result<(), ExportError> {
+        self.flush(output)?;
+        let duration = self.packet_duration();
+        finish(
+            &mut self.encoder,
+            self.palette.as_mut(),
+            output,
+            (self.output, duration),
+        )
     }
 }
 
@@ -1737,12 +1995,63 @@ mod tests {
     }
 
     #[test]
-    fn gif_pictures_get_a_palette_each() {
+    fn gif_pictures_come_in_the_colors_their_palette_takes() {
         assert_eq!(
             picture_filters(Transform::default(), (480, 270), Pixel::PAL8),
-            "scale=480:270:flags=bicubic,setsar=1,split[all][some];\
-             [some]palettegen=stats_mode=single[palette];[all][palette]paletteuse=new=1"
+            "scale=480:270:flags=bicubic,setsar=1,format=bgra"
         );
+    }
+
+    /// A picture of `size` in one `color`, blue, green, red and alpha.
+    fn filled(size: (u32, u32), color: [u8; 4], pts: i64) -> ffmpeg::frame::Video {
+        let mut frame = ffmpeg::frame::Video::new(Pixel::BGRA, size.0, size.1);
+        let stride = frame.stride(0);
+        for row in frame.data_mut(0).chunks_mut(stride) {
+            for pixel in row[..size.0 as usize * 4].chunks_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+        frame.set_pts(Some(pts));
+        frame
+    }
+
+    #[test]
+    fn a_gif_has_one_palette_from_all_its_pictures() {
+        crate::init();
+        if !gif_parts() {
+            eprintln!("no GIF filters here to test with");
+            return;
+        }
+        let base = ffmpeg::Rational::new(1, 100);
+        let colors = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]];
+        let pictures = || {
+            colors
+                .iter()
+                .enumerate()
+                .map(|(at, color)| filled((32, 16), *color, at as i64 * 7))
+        };
+        let mut palette = Palette::new();
+        for picture in pictures() {
+            assert!(palette.take(&picture, base).unwrap().is_empty());
+        }
+        assert!(palette.end().unwrap().is_empty());
+        assert!(palette.is_made());
+        let mut mapped = Vec::new();
+        for picture in pictures() {
+            mapped.extend(palette.take(&picture, base).unwrap());
+        }
+        mapped.extend(palette.end().unwrap());
+        assert_eq!(mapped.len(), 3);
+        let pts: Vec<_> = mapped.iter().map(|frame| frame.pts()).collect();
+        assert_eq!(pts, [Some(0), Some(7), Some(14)]);
+        let palette_of = |frame: &ffmpeg::frame::Video| ffi::palette(frame).unwrap();
+        let first = palette_of(&mapped[0]);
+        for frame in &mapped {
+            assert_eq!(frame.format(), Pixel::PAL8);
+            assert_eq!(palette_of(frame), first);
+        }
+        let held = |color: [u8; 4]| first.chunks(4).any(|entry| entry == color);
+        assert!(colors.into_iter().all(held), "{first:?}");
     }
 
     /// The gif muxer's ticks of the pictures kept of those at `times`,

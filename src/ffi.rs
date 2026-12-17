@@ -1132,6 +1132,19 @@ pub fn has_muxer(name: &str) -> bool {
     !unsafe { ffi::av_guess_format(name.as_ptr(), std::ptr::null(), std::ptr::null()) }.is_null()
 }
 
+/// A PAL8 picture's palette: 256 colors of four bytes, blue, green, red
+/// and alpha; none for pictures of other formats.
+#[cfg(test)]
+pub fn palette(frame: &ffmpeg::frame::Video) -> Option<Vec<u8>> {
+    if frame.format() != ffmpeg::format::Pixel::PAL8 {
+        return None;
+    }
+    // SAFETY: a PAL8 frame's second plane is its palette, 1024 bytes,
+    // kept as long as the frame is.
+    let data = unsafe { (*frame.as_ptr()).data[1] };
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, 1024) }.to_vec())
+}
+
 /// The pixel format FFmpeg names `name`, if it knows one.
 pub fn pixel_named(name: &str) -> Option<ffmpeg::format::Pixel> {
     let name = std::ffi::CString::new(name).ok()?;

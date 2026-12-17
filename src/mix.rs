@@ -112,37 +112,59 @@ pub(crate) fn run(
     };
 
     let total = edit.duration();
-    let mut readers: Vec<Reader> = Vec::new();
-    if picture.is_some() {
-        readers.push(Reader::new(Track::Picture, lanes.picture, picture_stream));
-    }
-    if sound_sink.is_some() {
-        readers.push(Reader::new(Track::Sound, lanes.sound, own_sound));
-    }
     let mut reported = Instant::now();
-    // The reader behind in the edited time goes next, so the output's
-    // picture and sound come interleaved.
-    while let Some(reader) = readers
-        .iter_mut()
-        .filter(|reader| !reader.done)
-        .min_by(|first, second| first.reached.total_cmp(&second.reached))
-    {
-        if stop.load(Ordering::Relaxed) {
-            return Err(ExportError::Cancelled);
+    // A GIF reads the edit twice, the first time for its palette.
+    let readings = if picture.as_ref().is_some_and(PictureSink::gathering) {
+        2
+    } else {
+        1
+    };
+    debug_assert!(
+        readings == 1 || sound_sink.is_none(),
+        "sound would be read twice"
+    );
+    for reading in 0..readings {
+        if reading > 0
+            && let Some(sink) = &mut picture
+        {
+            sink.gathered(&mut output)?;
         }
-        let mut sinks = Sinks {
-            picture: picture.as_mut(),
-            sound: sound_sink.as_mut(),
-            output: &mut output,
-        };
-        reader.step(job, edit, &mut sinks)?;
-        if reported.elapsed() >= Duration::from_millis(250) && total > 0.0 {
-            reported = Instant::now();
-            let done = readers
-                .iter()
-                .map(|reader| if reader.done { total } else { reader.reached })
-                .fold(total, f64::min);
-            events(ExportEvent::Progress((done / total).clamp(0.0, 1.0)));
+        let mut readers: Vec<Reader> = Vec::new();
+        if picture.is_some() {
+            readers.push(Reader::new(
+                Track::Picture,
+                lanes.picture.clone(),
+                picture_stream,
+            ));
+        }
+        if sound_sink.is_some() {
+            readers.push(Reader::new(Track::Sound, lanes.sound.clone(), own_sound));
+        }
+        // The reader behind in the edited time goes next, so the output's
+        // picture and sound come interleaved.
+        while let Some(reader) = readers
+            .iter_mut()
+            .filter(|reader| !reader.done)
+            .min_by(|first, second| first.reached.total_cmp(&second.reached))
+        {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            let mut sinks = Sinks {
+                picture: picture.as_mut(),
+                sound: sound_sink.as_mut(),
+                output: &mut output,
+            };
+            reader.step(job, edit, &mut sinks)?;
+            if reported.elapsed() >= Duration::from_millis(250) && total > 0.0 {
+                reported = Instant::now();
+                let done = readers
+                    .iter()
+                    .map(|reader| if reader.done { total } else { reader.reached })
+                    .fold(total, f64::min);
+                let read = (reading as f64 + done / total) / readings as f64;
+                events(ExportEvent::Progress(read.clamp(0.0, 1.0)));
+            }
         }
     }
     if let Some(sink) = &mut picture {
@@ -628,6 +650,7 @@ struct PictureSink {
     shown: Transform,
     frame_duration: f64,
     thinning: Option<export::Thinning>,
+    palette: Option<export::Palette>,
     graph: Option<(GraphKey, ffmpeg::filter::Graph)>,
     downloads: ffi::Downloads,
     /// The last picture's time, in the encoder's time base.
@@ -662,6 +685,7 @@ impl PictureSink {
             shown: out.shown,
             frame_duration: out.frame_duration,
             thinning: out.thinning,
+            palette: out.palette,
             graph: None,
             downloads: ffi::Downloads::default(),
             last_pts: None,
@@ -777,28 +801,34 @@ impl PictureSink {
         Ok(graph)
     }
 
-    /// Encodes what the graph has ready.
-    fn pull(&mut self, output: &mut Output) -> Result<(), ExportError> {
-        let Some((_, graph)) = &mut self.graph else {
-            return Ok(());
-        };
+    /// How long each packet lasts that does not say, in the encoder's
+    /// time base.
+    fn packet_duration(&self) -> i64 {
         let base = self.encoder.encoder.time_base();
         let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
             thinning.shown_for(self.frame_duration)
         });
-        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
+        (shown_for / f64::from(base)).round().max(1.0) as i64
+    }
+
+    /// Encodes what the graph has ready.
+    fn pull(&mut self, output: &mut Output) -> Result<(), ExportError> {
+        let duration = self.packet_duration();
+        let Some((_, graph)) = &mut self.graph else {
+            return Ok(());
+        };
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
             && sink.sink().frame(&mut filtered).is_ok()
         {
-            let frame = match &self.encoder.frames {
-                Some(frames) => frames
-                    .upload(&filtered)
-                    .ok_or_else(|| failed("copying a picture to the graphics card"))?,
-                None => std::mem::replace(&mut filtered, ffmpeg::frame::Video::empty()),
-            };
-            self.encoder.encoder.send_frame(&frame).map_err(failed)?;
-            output.drain(&mut self.encoder.encoder, self.output, base, duration)?;
+            let frame = std::mem::replace(&mut filtered, ffmpeg::frame::Video::empty());
+            export::encode(
+                &mut self.encoder,
+                self.palette.as_mut(),
+                frame,
+                output,
+                (self.output, duration),
+            )?;
         }
         Ok(())
     }
@@ -813,15 +843,37 @@ impl PictureSink {
         self.pull(output)
     }
 
+    /// Whether the edit is still to be read for a GIF's palette.
+    fn gathering(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| !palette.is_made())
+    }
+
+    /// Makes a GIF's palette from the pictures read, and starts again
+    /// from the first picture to encode them.
+    fn gathered(&mut self, output: &mut Output) -> Result<(), ExportError> {
+        self.flush(output)?;
+        if let Some(palette) = &mut self.palette {
+            palette.end()?;
+        }
+        self.graph = None;
+        self.last_pts = None;
+        self.thinning = self
+            .thinning
+            .map(|_| export::Thinning::new(self.frame_duration, export::GIF_RATE));
+        Ok(())
+    }
+
     fn finish(&mut self, output: &mut Output) -> Result<(), ExportError> {
         self.flush(output)?;
-        let _ = self.encoder.encoder.send_eof();
-        let base = self.encoder.encoder.time_base();
-        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
-            thinning.shown_for(self.frame_duration)
-        });
-        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
-        output.drain(&mut self.encoder.encoder, self.output, base, duration)
+        let duration = self.packet_duration();
+        export::finish(
+            &mut self.encoder,
+            self.palette.as_mut(),
+            output,
+            (self.output, duration),
+        )
     }
 }
 
