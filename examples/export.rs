@@ -1,7 +1,7 @@
 //! Exports a file, as the Export dialog does, and prints how it went.
 //!
 //! cargo run --release --example export -- [--format
-//! h264|hevc|av1|aac|mp3|opus|flac|alac|wav] [--quality <kb/s or bits>]
+//! h264|hevc|av1|gif|aac|mp3|opus|flac|alac|wav] [--quality <kb/s or bits>]
 //! [--lines <lines>] [--software] [--clips <from>-<to>,...] [--turns
 //! <quarter turns>] [--mirror] [--streams <picture>,<sound>] [--insert
 //! <file>@<at>] [--sound <file>@<from>-<to>] [--picture <file>@<from>-<to>]
@@ -72,6 +72,7 @@ fn main() {
                 format = match arguments.next().as_deref() {
                     Some("hevc") => Format::Hevc,
                     Some("av1") => Format::Av1,
+                    Some("gif") => Format::Gif,
                     Some("aac") => Format::Sound(Sound::Aac),
                     Some("mp3") => Format::Sound(Sound::Mp3),
                     Some("opus") => Format::Sound(Sound::Opus),

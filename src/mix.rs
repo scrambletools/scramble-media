@@ -42,6 +42,7 @@ pub(crate) fn run(
     });
     let own_sound = job
         .audio
+        .filter(|_| job.format.has_sound())
         .filter(|index| info.audio.iter().any(|track| track.track.index == *index));
     let lanes = edit.lanes((picture_stream.is_some(), own_sound.is_some()));
     // Sound from another file needs a sound stream, even where the file
@@ -50,17 +51,17 @@ pub(crate) fn run(
     let other_sound = edit.first_other_sound(&sources);
     let sound_from = match (own_sound, other_sound) {
         (Some(index), _) => Some(Opened::Own(index)),
-        (None, Some(source)) => edit
+        (None, Some(source)) if job.format.has_sound() => edit
             .other(source)
             .map(|other| Opened::Other(other.path.clone())),
-        (None, None) => None,
+        (None, _) => None,
     };
     if picture_stream.is_none() && sound_from.is_none() {
         return Err(failed("nothing to export"));
     }
 
-    let muxer = sound_alone.map_or_else(|| export::muxer(&job.destination), Sound::muxer);
-    let mut context = ffmpeg::format::output_as(&temporary, muxer).map_err(failed)?;
+    let mut context =
+        ffmpeg::format::output_as(&temporary, export::container(job)).map_err(failed)?;
     let global_header = context
         .format()
         .flags()
@@ -618,6 +619,7 @@ struct PictureSink {
     /// How the file edited's pictures are turned.
     shown: Transform,
     frame_duration: f64,
+    thinning: Option<export::Thinning>,
     graph: Option<(GraphKey, ffmpeg::filter::Graph)>,
     downloads: ffi::Downloads,
     /// The last picture's time, in the encoder's time base.
@@ -651,6 +653,7 @@ impl PictureSink {
             transform,
             shown: out.shown,
             frame_duration: out.frame_duration,
+            thinning: out.thinning,
             graph: None,
             downloads: ffi::Downloads::default(),
             last_pts: None,
@@ -665,6 +668,11 @@ impl PictureSink {
         kind: Kind,
         output: &mut Output,
     ) -> Result<(), ExportError> {
+        if let Some(thinning) = &mut self.thinning
+            && !thinning.keep(edited)
+        {
+            return Ok(());
+        }
         let mut frame = if ffi::is_hardware(&frame) {
             self.downloads.download(&frame).map_err(failed)?
         } else {
@@ -767,7 +775,10 @@ impl PictureSink {
             return Ok(());
         };
         let base = self.encoder.encoder.time_base();
-        let duration = (self.frame_duration / f64::from(base)).round().max(1.0) as i64;
+        let shown_for = self
+            .thinning
+            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
             && sink.sink().frame(&mut filtered).is_ok()
@@ -798,7 +809,10 @@ impl PictureSink {
         self.flush(output)?;
         let _ = self.encoder.encoder.send_eof();
         let base = self.encoder.encoder.time_base();
-        let duration = (self.frame_duration / f64::from(base)).round().max(1.0) as i64;
+        let shown_for = self
+            .thinning
+            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         output.drain(&mut self.encoder.encoder, self.output, base, duration)
     }
 }
@@ -832,13 +846,7 @@ fn fit_filters(
         "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic"
     ));
     filters.push(format!("pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"));
-    filters.push(format!(
-        "format={}",
-        format
-            .descriptor()
-            .map_or("yuv420p", |descriptor| descriptor.name())
-    ));
-    filters.push("setsar=1".to_owned());
+    filters.push(export::encoder_filters(format));
     filters.join(",")
 }
 

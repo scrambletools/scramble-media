@@ -1,8 +1,8 @@
 //! Exporting a file, as edited, to a new one: its picture to H.264, HEVC
 //! or AV1, on a graphics card's encoder where one opens, else on the
-//! processor, with its sound as AAC; or the sound alone, compressed or
-//! lossless. Pictures are turned and flipped as the edit says, and made
-//! smaller when asked.
+//! processor, with its sound as AAC; its picture alone as a GIF; or the
+//! sound alone, compressed or lossless. Pictures are turned and flipped
+//! as the edit says, and made smaller when asked.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,9 +24,15 @@ pub enum Format {
     H264,
     Hevc,
     Av1,
+    /// The picture alone, at most [`GIF_RATE`] pictures a second, each
+    /// with a palette of its own, looping for ever.
+    Gif,
     /// The sound alone.
     Sound(Sound),
 }
+
+/// The most pictures a second a GIF is made with.
+pub const GIF_RATE: u32 = 15;
 
 impl Format {
     /// The formats of pictures.
@@ -38,6 +44,7 @@ impl Format {
             Format::H264 => "h264",
             Format::Hevc => "hevc",
             Format::Av1 => "av1",
+            Format::Gif => "gif",
             Format::Sound(sound) => sound.key(),
         }
     }
@@ -45,6 +52,7 @@ impl Format {
     pub fn from_key(key: &str) -> Option<Format> {
         Format::VIDEO
             .into_iter()
+            .chain([Format::Gif])
             .find(|format| format.key().eq_ignore_ascii_case(key.trim()))
             .or_else(|| Sound::from_key(key).map(Format::Sound))
     }
@@ -53,7 +61,25 @@ impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Format::Sound(sound) => sound.extension(),
+            Format::Gif => "gif",
             _ => "mp4",
+        }
+    }
+
+    /// Whether its files hold sound.
+    pub fn has_sound(self) -> bool {
+        self != Format::Gif
+    }
+
+    /// Whether this system's FFmpeg has an encoder for it at all, and for
+    /// a GIF, its muxer and palette filters.
+    pub fn available(self) -> bool {
+        crate::init();
+        match self {
+            Format::Sound(sound) => sound.available(),
+            _ => candidates(self)
+                .iter()
+                .any(|candidate| ffmpeg::encoder::find_by_name(candidate.name).is_some()),
         }
     }
 }
@@ -313,13 +339,14 @@ pub(crate) fn candidates(format: Format) -> Vec<Encoder> {
         Format::Av1 if cfg!(target_os = "macos") => &[],
         Format::Av1 if cfg!(windows) => &["av1_nvenc", "av1_amf", "av1_qsv"],
         Format::Av1 => &["av1_nvenc", "av1_vaapi", "av1_qsv"],
-        Format::Sound(_) => &[],
+        Format::Gif | Format::Sound(_) => &[],
     };
     let software: &[&str] = match format {
         Format::H264 => &["libx264"],
         Format::Hevc => &["libx265"],
         Format::Av1 => &["libsvtav1", "libaom-av1"],
-        Format::Sound(_) => &[],
+        Format::Gif if gif_parts() => &["gif"],
+        Format::Gif | Format::Sound(_) => &[],
     };
     hardware
         .iter()
@@ -332,6 +359,15 @@ pub(crate) fn candidates(format: Format) -> Vec<Encoder> {
             hardware: false,
         }))
         .collect()
+}
+
+/// Whether this system's FFmpeg has what a GIF needs besides its
+/// encoder: the muxer, and the filters making each picture's palette.
+fn gif_parts() -> bool {
+    crate::init();
+    ffi::has_muxer("gif")
+        && ffmpeg::filter::find("palettegen").is_some()
+        && ffmpeg::filter::find("paletteuse").is_some()
 }
 
 /// The encoder an export to `format` of `size` pictures would use, on a
@@ -425,7 +461,9 @@ pub(crate) fn open_video(
         .unwrap_or_default();
     let through_memory = formats.contains(&Pixel::VAAPI);
     // Ten bits where the picture has them and the encoder takes them.
-    let wanted: &[Pixel] = if picture.ten_bit && format != Format::H264 {
+    let wanted: &[Pixel] = if format == Format::Gif {
+        &[Pixel::PAL8]
+    } else if picture.ten_bit && format != Format::H264 {
         &[
             Pixel::P010LE,
             Pixel::YUV420P10LE,
@@ -613,14 +651,54 @@ pub(crate) fn picture_filters(transform: Transform, size: (u32, u32), format: Pi
         _ => {}
     }
     filters.push(format!("scale={}:{}:flags=bicubic", size.0, size.1));
-    filters.push(format!(
-        "format={}",
+    filters.push(encoder_filters(format));
+    filters.join(",")
+}
+
+/// The last filters before an encoder taking `format`: square pixels in
+/// that format, or for a palette, one made for each picture.
+pub(crate) fn encoder_filters(format: Pixel) -> String {
+    if format == Pixel::PAL8 {
+        return "setsar=1,split[all][some];[some]palettegen=stats_mode=single[palette];\
+                [all][palette]paletteuse=new=1"
+            .to_owned();
+    }
+    format!(
+        "format={},setsar=1",
         format
             .descriptor()
             .map_or("yuv420p", |descriptor| descriptor.name())
-    ));
-    filters.push("setsar=1".to_owned());
-    filters.join(",")
+    )
+}
+
+/// Leaves out pictures closer together than a format holds: of those in
+/// each `spacing` seconds of the edited time, it keeps the first.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Thinning {
+    pub spacing: f64,
+    last: Option<i64>,
+}
+
+impl Thinning {
+    /// For pictures `frame_duration` apart, made at most `rate` a second:
+    /// none where they are as far apart already.
+    pub fn new(frame_duration: f64, rate: u32) -> Option<Self> {
+        let spacing = 1.0 / f64::from(rate.max(1));
+        (frame_duration < spacing * 0.99).then_some(Self {
+            spacing,
+            last: None,
+        })
+    }
+
+    /// Whether to keep the picture at `at` seconds.
+    pub fn keep(&mut self, at: f64) -> bool {
+        let slot = (at / self.spacing + 1e-6).floor() as i64;
+        if self.last.is_some_and(|last| slot <= last) {
+            return false;
+        }
+        self.last = Some(slot);
+        true
+    }
 }
 
 /// The output's streams, as each is fed.
@@ -679,6 +757,7 @@ struct VideoSide {
     graph: Option<ffmpeg::filter::Graph>,
     filters: String,
     frame_duration: f64,
+    thinning: Option<Thinning>,
     last: Option<f64>,
 }
 
@@ -733,13 +812,13 @@ fn run(
     });
     let audio_stream = job
         .audio
+        .filter(|_| job.format.has_sound())
         .filter(|index| info.audio.iter().any(|track| track.track.index == *index));
     if video_stream.is_none() && audio_stream.is_none() {
         return Err(ExportError::Failed("nothing to export".to_owned()));
     }
 
-    let muxer = sound_alone.map_or_else(|| muxer(&job.destination), Sound::muxer);
-    let mut context = ffmpeg::format::output_as(&temporary, muxer).map_err(failed)?;
+    let mut context = ffmpeg::format::output_as(&temporary, container(job)).map_err(failed)?;
     let global_header = context
         .format()
         .flags()
@@ -894,6 +973,16 @@ pub(crate) fn muxer(path: &Path) -> &'static str {
     }
 }
 
+/// FFmpeg's muxer for what `job` makes: its format's, where only one
+/// holds it, else by the file's ending.
+pub(crate) fn container(job: &Job) -> &'static str {
+    match job.format {
+        Format::Sound(sound) => sound.muxer(),
+        Format::Gif => "gif",
+        _ => muxer(&job.destination),
+    }
+}
+
 /// Where `packet` comes in the file's time, by its decoding time where
 /// it has one, which is in order, else its presentation time; and which.
 fn order(
@@ -916,6 +1005,9 @@ pub(crate) struct PictureOut {
     pub output: usize,
     pub size: (u32, u32),
     pub frame_duration: f64,
+    /// For a format holding fewer pictures a second than the file, which
+    /// to leave out.
+    pub thinning: Option<Thinning>,
     /// How the stream's pictures are turned: the edit's way after their
     /// own.
     pub shown: Transform,
@@ -1020,12 +1112,16 @@ pub(crate) fn picture_out(
     if job.format == Format::Hevc {
         ffi::set_codec_tag(&mut out, b"hvc1");
     }
+    let frame_duration = 1.0 / f64::from(rate).max(1.0);
     Ok(PictureOut {
         chosen: candidate,
         encoder,
         output: out.index(),
         size,
-        frame_duration: 1.0 / f64::from(rate).max(1.0),
+        frame_duration,
+        thinning: (job.format == Format::Gif)
+            .then(|| Thinning::new(frame_duration, GIF_RATE))
+            .flatten(),
         shown,
     })
 }
@@ -1064,6 +1160,7 @@ fn video_side(
         graph: None,
         filters,
         frame_duration: out.frame_duration,
+        thinning: out.thinning,
         last: None,
     })
 }
@@ -1093,6 +1190,11 @@ impl VideoSide {
                 continue;
             }
             let edited = source + span.shift;
+            if let Some(thinning) = &mut self.thinning
+                && !thinning.keep(edited)
+            {
+                continue;
+            }
             let mut frame = if ffi::is_hardware(&decoded) {
                 self.downloads.download(&decoded).map_err(failed)?
             } else {
@@ -1157,7 +1259,10 @@ impl VideoSide {
             return Ok(());
         };
         let base = self.encoder.encoder.time_base();
-        let duration = (self.frame_duration / f64::from(base)).round().max(1.0) as i64;
+        let shown_for = self
+            .thinning
+            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
             && sink.sink().frame(&mut filtered).is_ok()
@@ -1184,7 +1289,10 @@ impl VideoSide {
         self.pull(output)?;
         let _ = self.encoder.encoder.send_eof();
         let base = self.encoder.encoder.time_base();
-        let duration = (self.frame_duration / f64::from(base)).round().max(1.0) as i64;
+        let shown_for = self
+            .thinning
+            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         output.drain(&mut self.encoder.encoder, self.output, base, duration)
     }
 }
@@ -1561,5 +1669,70 @@ mod tests {
             temporary_path(Path::new("/tmp/clip.mp4")),
             Path::new("/tmp/.clip.part.mp4")
         );
+    }
+
+    #[test]
+    fn a_gif_is_pictures_alone_in_a_gif_file() {
+        assert_eq!(Format::from_key("GIF"), Some(Format::Gif));
+        assert_eq!(Format::Gif.extension(), "gif");
+        let job = Job {
+            source: PathBuf::from("clip.mp4"),
+            edit: None,
+            video: Some(0),
+            audio: Some(1),
+            format: Format::Gif,
+            lines: None,
+            quality: None,
+            hardware: false,
+            destination: PathBuf::from("clip.mp4"),
+        };
+        assert_eq!(container(&job), "gif");
+        assert_eq!(
+            container(&Job {
+                format: Format::H264,
+                ..job
+            }),
+            "mp4"
+        );
+        assert!(!Format::Gif.has_sound());
+        // The system's FFmpeg here has the gif encoder, muxer and filters.
+        assert!(Format::Gif.available());
+        assert!(Format::H264.has_sound());
+        // Recording offers the formats of VIDEO, which a GIF is not.
+        assert!(!Format::VIDEO.contains(&Format::Gif));
+    }
+
+    #[test]
+    fn gif_pictures_get_a_palette_each() {
+        assert_eq!(
+            picture_filters(Transform::default(), (480, 270), Pixel::PAL8),
+            "scale=480:270:flags=bicubic,setsar=1,split[all][some];\
+             [some]palettegen=stats_mode=single[palette];[all][palette]paletteuse=new=1"
+        );
+    }
+
+    #[test]
+    fn faster_pictures_are_thinned_to_the_rate() {
+        let kept = |rate: u32| {
+            let duration = 1.0 / f64::from(rate);
+            Thinning::new(duration, GIF_RATE).map(|mut thinning| {
+                (0..rate * 2)
+                    .filter(|index| thinning.keep(f64::from(*index) * duration))
+                    .count()
+            })
+        };
+        assert_eq!(kept(30), Some(30));
+        assert_eq!(kept(60), Some(30));
+        assert_eq!(kept(25), Some(30));
+        // 29.97 a second keeps every other picture too.
+        let ntsc = 1001.0 / 30000.0;
+        let mut thinning = Thinning::new(ntsc, GIF_RATE).expect("faster than 15");
+        let kept: Vec<u32> = (0..8)
+            .filter(|index| thinning.keep(f64::from(*index) * ntsc))
+            .collect();
+        assert_eq!(kept, [0, 2, 4, 6]);
+        // As slow as a GIF's rate or slower, every picture stays.
+        assert!(Thinning::new(1.0 / 15.0, GIF_RATE).is_none());
+        assert!(Thinning::new(1.0 / 10.0, GIF_RATE).is_none());
     }
 }

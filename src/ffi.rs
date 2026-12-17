@@ -1122,6 +1122,16 @@ pub fn sink_picture(context: &mut ffmpeg::filter::Context) -> (u32, u32, (i32, i
     }
 }
 
+/// Whether FFmpeg has a muxer named `name`.
+pub fn has_muxer(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated name, and no file name or MIME type;
+    // FFmpeg only reads it and returns a static description or null.
+    !unsafe { ffi::av_guess_format(name.as_ptr(), std::ptr::null(), std::ptr::null()) }.is_null()
+}
+
 /// The pixel format FFmpeg names `name`, if it knows one.
 pub fn pixel_named(name: &str) -> Option<ffmpeg::format::Pixel> {
     let name = std::ffi::CString::new(name).ok()?;
