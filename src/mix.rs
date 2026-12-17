@@ -475,6 +475,14 @@ impl Reader {
                     let Some(sink) = sinks.picture.as_deref_mut() else {
                         continue;
                     };
+                    // Unfiltered pictures a GIF leaves out stay on the graphics card.
+                    if picture_chain.is_none()
+                        && sink
+                            .thinning
+                            .is_some_and(|thinning| !thinning.may_keep(edited))
+                    {
+                        continue;
+                    }
                     let frame = if ffi::is_hardware(&frame) {
                         sink.downloads.download(&frame).map_err(failed)?
                     } else {
@@ -668,16 +676,6 @@ impl PictureSink {
         kind: Kind,
         output: &mut Output,
     ) -> Result<(), ExportError> {
-        if let Some(thinning) = &mut self.thinning
-            && !thinning.keep(edited)
-        {
-            return Ok(());
-        }
-        let mut frame = if ffi::is_hardware(&frame) {
-            self.downloads.download(&frame).map_err(failed)?
-        } else {
-            frame
-        };
         let base = self.encoder.encoder.time_base();
         let pts = (edited / f64::from(base)).round() as i64;
         // Where parts meet, a picture at or before the last one is left
@@ -685,7 +683,17 @@ impl PictureSink {
         if self.last_pts.is_some_and(|last| pts <= last) {
             return Ok(());
         }
+        if let Some(thinning) = &mut self.thinning
+            && !thinning.keep(edited, pts, base)
+        {
+            return Ok(());
+        }
         self.last_pts = Some(pts);
+        let mut frame = if ffi::is_hardware(&frame) {
+            self.downloads.download(&frame).map_err(failed)?
+        } else {
+            frame
+        };
         frame.set_pts(Some(pts));
         let sample = frame.aspect_ratio();
         let sample = if sample.numerator() > 0 && sample.denominator() > 0 {
@@ -775,9 +783,9 @@ impl PictureSink {
             return Ok(());
         };
         let base = self.encoder.encoder.time_base();
-        let shown_for = self
-            .thinning
-            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
+            thinning.shown_for(self.frame_duration)
+        });
         let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
@@ -809,9 +817,9 @@ impl PictureSink {
         self.flush(output)?;
         let _ = self.encoder.encoder.send_eof();
         let base = self.encoder.encoder.time_base();
-        let shown_for = self
-            .thinning
-            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
+            thinning.shown_for(self.frame_duration)
+        });
         let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         output.drain(&mut self.encoder.encoder, self.output, base, duration)
     }

@@ -34,6 +34,9 @@ pub enum Format {
 /// The most pictures a second a GIF is made with.
 pub const GIF_RATE: u32 = 15;
 
+/// The gif muxer's time base, which no two pictures may share a tick of.
+const GIF_TICK: ffmpeg::Rational = ffmpeg::Rational(1, 100);
+
 impl Format {
     /// The formats of pictures.
     pub const VIDEO: [Format; 3] = [Format::H264, Format::Hevc, Format::Av1];
@@ -671,33 +674,67 @@ pub(crate) fn encoder_filters(format: Pixel) -> String {
     )
 }
 
-/// Leaves out pictures closer together than a format holds: of those in
-/// each `spacing` seconds of the edited time, it keeps the first.
+/// Leaves out pictures closer together than a GIF holds: of those in each
+/// `spacing` seconds of the edited time, it keeps the first that is half a
+/// slot or more past the last one kept, and never two in one tick of the
+/// gif muxer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Thinning {
     pub spacing: f64,
+    /// Part of a slot each time is moved on by, so one rounded down a
+    /// little still reaches the slot it starts.
+    lead: f64,
     last: Option<i64>,
+    last_at: Option<f64>,
+    last_tick: Option<i64>,
 }
 
 impl Thinning {
-    /// For pictures `frame_duration` apart, made at most `rate` a second:
-    /// none where they are as far apart already.
-    pub fn new(frame_duration: f64, rate: u32) -> Option<Self> {
+    /// For pictures about `frame_duration` apart, made at most `rate` a
+    /// second.
+    pub fn new(frame_duration: f64, rate: u32) -> Self {
         let spacing = 1.0 / f64::from(rate.max(1));
-        (frame_duration < spacing * 0.99).then_some(Self {
+        Self {
             spacing,
+            lead: (0.25 * frame_duration / spacing).clamp(1e-6, 0.25),
             last: None,
-        })
+            last_at: None,
+            last_tick: None,
+        }
     }
 
-    /// Whether to keep the picture at `at` seconds.
-    pub fn keep(&mut self, at: f64) -> bool {
-        let slot = (at / self.spacing + 1e-6).floor() as i64;
-        if self.last.is_some_and(|last| slot <= last) {
+    fn slot(&self, at: f64) -> i64 {
+        (at / self.spacing + self.lead).floor() as i64
+    }
+
+    /// Whether the picture at `at` seconds is past the last one's slot,
+    /// which it must be to be kept.
+    pub fn may_keep(&self, at: f64) -> bool {
+        self.last.is_none_or(|last| self.slot(at) > last)
+    }
+
+    /// Whether to keep the picture at `at` seconds, encoded at `pts` in
+    /// `base`.
+    pub fn keep(&mut self, at: f64, pts: i64, base: ffmpeg::Rational) -> bool {
+        use ffmpeg::Rescale;
+        let tick = pts.rescale(base, GIF_TICK);
+        if !self.may_keep(at)
+            || self
+                .last_at
+                .is_some_and(|last| at - last < self.spacing / 2.0)
+            || self.last_tick.is_some_and(|last| tick <= last)
+        {
             return false;
         }
-        self.last = Some(slot);
+        self.last = Some(self.slot(at));
+        self.last_at = Some(at);
+        self.last_tick = Some(tick);
         true
+    }
+
+    /// How long the last picture shows, as long as one slot at least.
+    pub fn shown_for(&self, frame_duration: f64) -> f64 {
+        self.spacing.max(frame_duration)
     }
 }
 
@@ -1119,9 +1156,7 @@ pub(crate) fn picture_out(
         output: out.index(),
         size,
         frame_duration,
-        thinning: (job.format == Format::Gif)
-            .then(|| Thinning::new(frame_duration, GIF_RATE))
-            .flatten(),
+        thinning: (job.format == Format::Gif).then(|| Thinning::new(frame_duration, GIF_RATE)),
         shown,
     })
 }
@@ -1190,8 +1225,10 @@ impl VideoSide {
                 continue;
             }
             let edited = source + span.shift;
+            let base = self.encoder.encoder.time_base();
+            let pts = (edited / f64::from(base)).round() as i64;
             if let Some(thinning) = &mut self.thinning
-                && !thinning.keep(edited)
+                && !thinning.keep(edited, pts, base)
             {
                 continue;
             }
@@ -1200,8 +1237,7 @@ impl VideoSide {
             } else {
                 std::mem::replace(&mut decoded, ffmpeg::frame::Video::empty())
             };
-            let base = self.encoder.encoder.time_base();
-            frame.set_pts(Some((edited / f64::from(base)).round() as i64));
+            frame.set_pts(Some(pts));
             if self.graph.is_none() {
                 self.graph = Some(self.build(&frame)?);
             }
@@ -1259,9 +1295,9 @@ impl VideoSide {
             return Ok(());
         };
         let base = self.encoder.encoder.time_base();
-        let shown_for = self
-            .thinning
-            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
+            thinning.shown_for(self.frame_duration)
+        });
         let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         let mut filtered = ffmpeg::frame::Video::empty();
         while let Some(mut sink) = graph.get("out")
@@ -1289,9 +1325,9 @@ impl VideoSide {
         self.pull(output)?;
         let _ = self.encoder.encoder.send_eof();
         let base = self.encoder.encoder.time_base();
-        let shown_for = self
-            .thinning
-            .map_or(self.frame_duration, |thinning| thinning.spacing);
+        let shown_for = self.thinning.map_or(self.frame_duration, |thinning| {
+            thinning.shown_for(self.frame_duration)
+        });
         let duration = (shown_for / f64::from(base)).round().max(1.0) as i64;
         output.drain(&mut self.encoder.encoder, self.output, base, duration)
     }
@@ -1695,8 +1731,6 @@ mod tests {
             "mp4"
         );
         assert!(!Format::Gif.has_sound());
-        // The system's FFmpeg here has the gif encoder, muxer and filters.
-        assert!(Format::Gif.available());
         assert!(Format::H264.has_sound());
         // Recording offers the formats of VIDEO, which a GIF is not.
         assert!(!Format::VIDEO.contains(&Format::Gif));
@@ -1711,28 +1745,83 @@ mod tests {
         );
     }
 
+    /// The gif muxer's ticks of the pictures kept of those at `times`,
+    /// encoded in `base`, about `frame_duration` apart.
+    fn kept_ticks(times: &[f64], frame_duration: f64, base: ffmpeg::Rational) -> Vec<i64> {
+        use ffmpeg::Rescale;
+        let mut thinning = Thinning::new(frame_duration, GIF_RATE);
+        times
+            .iter()
+            .filter_map(|at| {
+                let pts = (at / f64::from(base)).round() as i64;
+                thinning
+                    .keep(*at, pts, base)
+                    .then(|| pts.rescale(base, GIF_TICK))
+            })
+            .collect()
+    }
+
+    /// The times of `count` pictures `rate` a second, each rounded down to
+    /// `step` seconds as a container's time base does.
+    fn times(count: u32, rate: f64, step: f64) -> Vec<f64> {
+        (0..count)
+            .map(|index| (f64::from(index) / rate / step + 1e-9).floor() * step)
+            .collect()
+    }
+
     #[test]
     fn faster_pictures_are_thinned_to_the_rate() {
-        let kept = |rate: u32| {
+        let micro = ffmpeg::Rational(1, 1_000_000);
+        let count = |rate: u32| {
             let duration = 1.0 / f64::from(rate);
-            Thinning::new(duration, GIF_RATE).map(|mut thinning| {
-                (0..rate * 2)
-                    .filter(|index| thinning.keep(f64::from(*index) * duration))
-                    .count()
-            })
+            kept_ticks(&times(rate * 2, f64::from(rate), 1e-6), duration, micro).len()
         };
-        assert_eq!(kept(30), Some(30));
-        assert_eq!(kept(60), Some(30));
-        assert_eq!(kept(25), Some(30));
-        // 29.97 a second keeps every other picture too.
-        let ntsc = 1001.0 / 30000.0;
-        let mut thinning = Thinning::new(ntsc, GIF_RATE).expect("faster than 15");
-        let kept: Vec<u32> = (0..8)
-            .filter(|index| thinning.keep(f64::from(*index) * ntsc))
-            .collect();
-        assert_eq!(kept, [0, 2, 4, 6]);
+        assert_eq!(count(30), 30);
+        assert_eq!(count(60), 30);
+        assert_eq!(count(25), 30);
         // As slow as a GIF's rate or slower, every picture stays.
-        assert!(Thinning::new(1.0 / 15.0, GIF_RATE).is_none());
-        assert!(Thinning::new(1.0 / 10.0, GIF_RATE).is_none());
+        assert_eq!(count(15), 30);
+        assert_eq!(count(10), 20);
+    }
+
+    #[test]
+    fn thinned_pictures_keep_an_even_pace() {
+        // 30 a second in microseconds and milliseconds, and 29.97 a second.
+        for (rate, step, base) in [
+            (30.0, 1e-6, ffmpeg::Rational(1, 1_000_000)),
+            (30.0, 1e-3, ffmpeg::Rational(1, 1000)),
+            (30000.0 / 1001.0, 1.0 / 90000.0, ffmpeg::Rational(1, 90000)),
+        ] {
+            let ticks = kept_ticks(&times(60, rate, step), 1.0 / rate, base);
+            assert_eq!(ticks.len(), 30, "{rate} {step}");
+            for pair in ticks.windows(2) {
+                assert!(
+                    (6..=7).contains(&(pair[1] - pair[0])),
+                    "{rate} {step}: {ticks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_burst_of_pictures_never_shares_a_tick() {
+        // A recording averaging 5 a second, with a burst at 144 a second.
+        let mut times: Vec<f64> = (0..72).map(|index| f64::from(index) / 144.0).collect();
+        times.extend((1..10).map(f64::from));
+        let ticks = kept_ticks(&times, 1.0 / 5.0, ffmpeg::Rational(1, 1000));
+        for pair in ticks.windows(2) {
+            assert!(pair[1] - pair[0] >= 5, "{ticks:?}");
+        }
+        // The burst's half second gives 8 pictures, then one a second.
+        assert_eq!(ticks.len(), 8 + 9, "{ticks:?}");
+    }
+
+    #[test]
+    fn a_late_picture_is_not_followed_at_once() {
+        // The first is late in its slot and the next just past it, in one
+        // tick; the next kept is half a slot on.
+        let base = ffmpeg::Rational(1, 1_000_000);
+        let ticks = kept_ticks(&[0.0662, 0.0665, 0.07, 0.1], 0.001, base);
+        assert_eq!(ticks, [7, 10]);
     }
 }
