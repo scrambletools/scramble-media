@@ -2,8 +2,8 @@
 //! taking packets from its queue, plus subtitles and cover art, which are
 //! small enough to decode as they are read.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -419,29 +419,105 @@ pub(crate) fn video_decoder(
     let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
     let (mut decoder, time_base) = open_decoder(input, index)?;
     let mut device = None;
+    let mut untried_av1 = None;
     if hardware {
         device = ffi::attach_hardware(&mut decoder.0);
         // FFmpeg's first AV1 decoder, dav1d, decodes on the processor
         // alone; its own decodes on graphics cards, and nothing else.
+        let kind = ffi::picture_kind(&stream);
+        let known = card_av1(kind);
         if device.is_none()
             && stream.parameters().id() == ffmpeg::codec::Id::AV1
+            && known != Some(false)
             && let Ok((mut native, _)) = open_decoder_with(input, index, Some("av1"))
             && let Some(found) = ffi::attach_hardware(&mut native.0)
         {
             decoder = native;
             device = Some(found);
+            untried_av1 = known.is_none().then_some(kind);
         }
     }
-    let decoder = match decoder.video() {
+    let mut decoder = match decoder.video() {
         Ok(decoder) => decoder,
         // A card that will not open this stream: decode on the processor.
         Err(_) if device.is_some() => {
             device = None;
+            untried_av1 = None;
             open_decoder(input, index)?.0.video()?
         }
         Err(error) => return Err(error),
     };
+    // A card can open FFmpeg's own AV1 decoder and still have no AV1
+    // decoder of its own, so it is tried on the stream's first picture.
+    if let Some(kind) = untried_av1
+        && let Some(decodes) = card_decodes_av1(&mut decoder, input, index)
+    {
+        CARD_AV1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((kind, decodes));
+        if !decodes {
+            device = None;
+            decoder = open_decoder(input, index)?.0.video()?;
+        }
+    }
     Ok((decoder, time_base, device))
+}
+
+/// Whether the graphics card decoded AV1 streams of each kind tried, by
+/// profile, pixel format and size, so a card is tried once a run.
+static CARD_AV1: Mutex<Vec<(ffi::PictureKind, bool)>> = Mutex::new(Vec::new());
+
+fn card_av1(kind: ffi::PictureKind) -> Option<bool> {
+    CARD_AV1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(tried, _)| *tried == kind)
+        .map(|(_, decodes)| *decodes)
+}
+
+/// Whether FFmpeg's own AV1 `decoder`, on a graphics card, decodes
+/// stream `index` from its first key picture: only at a picture does it
+/// find out whether the card decodes AV1 at the stream's profile and
+/// depth. The file is read again from its start for it. None where it
+/// cannot be tried: a stream that is not a file, as network AV1, or no
+/// picture within the first few packets.
+fn card_decodes_av1(
+    decoder: &mut ffmpeg::decoder::Video,
+    input: &ffmpeg::format::context::Input,
+    index: usize,
+) -> Option<bool> {
+    let url = ffi::input_url(input)?;
+    let path = url.strip_prefix("file:").unwrap_or(&url);
+    if !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    let mut again = ffmpeg::format::input(path).ok()?;
+    let packets = again
+        .packets()
+        .take(1000)
+        .filter(|(stream, _)| stream.index() == index)
+        .skip_while(|(_, packet)| !packet.is_key())
+        .take(16);
+    let mut frame = ffmpeg::frame::Video::empty();
+    let mut decodes = None;
+    for (_, packet) in packets {
+        if decoder.send_packet(&packet).is_err() {
+            decodes = Some(false);
+            break;
+        }
+        match decoder.receive_frame(&mut frame) {
+            Ok(()) => decodes = Some(true),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
+                continue;
+            }
+            Err(_) => decodes = Some(false),
+        }
+        break;
+    }
+    decoder.flush();
+    decodes
 }
 
 struct VideoDecoder {

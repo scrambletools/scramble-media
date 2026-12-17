@@ -571,6 +571,37 @@ pub fn stream_extradata(stream: &ffmpeg::format::stream::Stream) -> Option<Vec<u
     }
 }
 
+/// A picture stream's profile, pixel format, width and height.
+pub type PictureKind = (i32, i32, i32, i32);
+
+/// A picture stream's [`PictureKind`], as its parameters give it.
+pub fn picture_kind(stream: &ffmpeg::format::stream::Stream) -> PictureKind {
+    // SAFETY: the stream's parameters live while it is borrowed.
+    unsafe {
+        let parameters = (*stream.as_ptr()).codecpar;
+        if parameters.is_null() {
+            return (0, 0, 0, 0);
+        }
+        let parameters = &*parameters;
+        (
+            parameters.profile,
+            parameters.format,
+            parameters.width,
+            parameters.height,
+        )
+    }
+}
+
+/// The file name or address `input` was opened from.
+pub fn input_url(input: &ffmpeg::format::context::Input) -> Option<String> {
+    // SAFETY: the context lives while it is borrowed, and its url is a
+    // NUL-terminated string FFmpeg keeps, or null.
+    unsafe {
+        let url = (*input.as_ptr()).url;
+        (!url.is_null()).then(|| std::ffi::CStr::from_ptr(url).to_string_lossy().into_owned())
+    }
+}
+
 /// The source's programs, as an HLS stream's qualities: each one's
 /// streams, and the bit rate it says it needs.
 pub fn programs(input: &ffmpeg::format::context::Input) -> Vec<(Vec<usize>, Option<u64>)> {
@@ -1196,6 +1227,33 @@ pub fn set_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_input_says_where_it_was_opened_from() {
+        crate::init();
+        let dir = std::env::temp_dir().join(format!("scramble-media-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("silence.wav");
+        // A tenth of a second of 8 kHz, 16-bit mono silence.
+        let samples = 800u32 * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0]);
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&[2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&samples.to_le_bytes());
+        wav.resize(wav.len() + samples as usize, 0);
+        std::fs::write(&path, wav).unwrap();
+        let input = ffmpeg::format::input(&path).unwrap();
+        assert_eq!(input_url(&input).as_deref(), path.to_str());
+        drop(input);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn copies_are_laid_out_as_ffmpeg_lays_out_pictures() {
