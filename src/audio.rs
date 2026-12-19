@@ -38,6 +38,9 @@ pub(crate) fn period_frames(period: Duration, rate: u32) -> u32 {
 /// does, would otherwise hold playback up for good.
 const OPEN_WAIT: Duration = Duration::from_secs(2);
 
+/// Just under full scale, the loudest sample a 24-bit device can take.
+const LOUDEST: f32 = 1.0 - f32::EPSILON / 2.0;
+
 /// How many opens were given up on and are still waiting for the system.
 /// While one is, outputs open silent at once rather than wait again.
 static UNANSWERED: AtomicIsize = AtomicIsize::new(0);
@@ -320,6 +323,7 @@ impl Shared {
         let channels = usize::from(self.channels.max(1));
         let gain = self.gain();
         let silence = T::from_sample(0.0f32);
+        let integer = !T::FORMAT.is_float();
         let mut copying = self.copying.lock().unwrap_or_else(PoisonError::into_inner);
         let copying = &mut *copying;
         copying.frames.clear();
@@ -355,7 +359,11 @@ impl Shared {
                 .iter_mut()
                 .zip(&chunk.samples[chunk.played..chunk.played + take])
             {
-                *target = T::from_sample(sample * gain);
+                let mut sample = sample * gain;
+                if integer {
+                    sample = sample.clamp(-1.0, LOUDEST);
+                }
+                *target = T::from_sample(sample);
             }
             for frame in chunk.samples[chunk.played..chunk.played + take].chunks_exact(channels) {
                 recent.push(frame.iter().sum::<f32>() / channels as f32);
@@ -624,10 +632,17 @@ impl Output {
         });
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, config, &shared),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config, &shared),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config, &shared),
-            cpal::SampleFormat::I32 => build::<i32>(&device, config, &shared),
             cpal::SampleFormat::F64 => build::<f64>(&device, config, &shared),
+            cpal::SampleFormat::I8 => build::<i8>(&device, config, &shared),
+            cpal::SampleFormat::I16 => build::<i16>(&device, config, &shared),
+            cpal::SampleFormat::I24 => build::<cpal::I24>(&device, config, &shared),
+            cpal::SampleFormat::I32 => build::<i32>(&device, config, &shared),
+            cpal::SampleFormat::I64 => build::<i64>(&device, config, &shared),
+            cpal::SampleFormat::U8 => build::<u8>(&device, config, &shared),
+            cpal::SampleFormat::U16 => build::<u16>(&device, config, &shared),
+            cpal::SampleFormat::U24 => build::<cpal::U24>(&device, config, &shared),
+            cpal::SampleFormat::U32 => build::<u32>(&device, config, &shared),
+            cpal::SampleFormat::U64 => build::<u64>(&device, config, &shared),
             other => {
                 return Err(OutputError::Device(format!(
                     "unsupported sample format {other}"
@@ -760,6 +775,17 @@ mod tests {
         assert_eq!(&out[12..], &[0.0; 4]);
         // Four frames were played before the second fill.
         assert!((shared.clock.now() - 2.004).abs() < 0.01);
+    }
+
+    #[test]
+    fn full_scale_fits_24_bit_samples() {
+        let shared = shared();
+        let stop = AtomicBool::new(false);
+        assert!(shared.push(0, 0.0, 0.001, vec![1.0, -1.0, 1.5, 0.5], &stop));
+        let mut out = [<cpal::I24 as cpal::Sample>::EQUILIBRIUM; 4];
+        shared.fill(&mut out, Duration::ZERO);
+        let inner: Vec<i32> = out.iter().map(|sample| sample.inner()).collect();
+        assert_eq!(inner, [8_388_607, -8_388_608, 8_388_607, 4_194_304]);
     }
 
     #[test]

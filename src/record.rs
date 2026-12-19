@@ -523,10 +523,17 @@ fn open_stream(
     });
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, config, &shared),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config, &shared),
-        cpal::SampleFormat::U16 => build::<u16>(&device, config, &shared),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config, &shared),
         cpal::SampleFormat::F64 => build::<f64>(&device, config, &shared),
+        cpal::SampleFormat::I8 => build::<i8>(&device, config, &shared),
+        cpal::SampleFormat::I16 => build::<i16>(&device, config, &shared),
+        cpal::SampleFormat::I24 => build::<cpal::I24>(&device, config, &shared),
+        cpal::SampleFormat::I32 => build::<i32>(&device, config, &shared),
+        cpal::SampleFormat::I64 => build::<i64>(&device, config, &shared),
+        cpal::SampleFormat::U8 => build::<u8>(&device, config, &shared),
+        cpal::SampleFormat::U16 => build::<u16>(&device, config, &shared),
+        cpal::SampleFormat::U24 => build::<cpal::U24>(&device, config, &shared),
+        cpal::SampleFormat::U32 => build::<u32>(&device, config, &shared),
+        cpal::SampleFormat::U64 => build::<u64>(&device, config, &shared),
         other => return Err(format!("unsupported sample format {other}")),
     }?;
     stream.play().map_err(|error| error.to_string())?;
