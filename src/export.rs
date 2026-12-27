@@ -987,7 +987,7 @@ pub(crate) fn failed(error: impl std::fmt::Display) -> ExportError {
 struct VideoSide {
     stream: usize,
     chosen: Encoder,
-    decoder: ffmpeg::decoder::Video,
+    decoder: crate::trial::TriedDecoder,
     time_base: ffmpeg::Rational,
     downloads: ffi::Downloads,
     encoder: VideoEncoder,
