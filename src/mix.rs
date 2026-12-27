@@ -207,7 +207,7 @@ struct Source {
 }
 
 enum Decoder {
-    Picture(ffmpeg::decoder::Video),
+    Picture(crate::trial::TriedDecoder),
     Sound(ffmpeg::decoder::Audio),
 }
 

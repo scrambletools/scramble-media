@@ -32,6 +32,7 @@ pub mod spectrum;
 pub mod subtitle;
 mod taken;
 pub mod thumbnails;
+mod trial;
 pub mod waveform;
 pub mod web;
 

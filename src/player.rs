@@ -336,7 +336,8 @@ pub enum Event {
     },
     Failed(String),
     /// Video decodes on this graphics card API, such as "vaapi", or on
-    /// the processor.
+    /// the processor. Comes again, with none, where the card turns out not
+    /// to decode a stream.
     Decoding(Option<&'static str>),
     /// The audio output could not open, so the file plays silently.
     NoSound(String),
@@ -436,6 +437,9 @@ pub(crate) struct Shared {
     /// The edit playing mixes files, so its picture and sound are read
     /// apart, and sound is placed exactly.
     pub mixed: AtomicBool,
+    /// The processor took over a stream the graphics card could not
+    /// decode, which the reader has yet to say.
+    pub fell_back: AtomicBool,
     /// The file playing, if it is one, for sound an edit mixes in from it.
     pub file: Option<PathBuf>,
     pub state: Mutex<State>,
@@ -592,6 +596,7 @@ impl Player {
             quality: Mutex::new(options.quality),
             edit: Mutex::new(None),
             mixed: AtomicBool::new(false),
+            fell_back: AtomicBool::new(false),
             file: match &source {
                 Source::File(path) => Some(path.clone()),
                 _ => None,
@@ -1750,6 +1755,9 @@ fn read(
     let mut packet = ffmpeg::Packet::empty();
     let network = source.is_url();
     while !shared.stopping() {
+        if shared.fell_back.swap(false, Ordering::Relaxed) {
+            events(Event::Decoding(None));
+        }
         let now = shared.clock.now();
         let read_to = decoders.read_to();
         shared
@@ -2180,6 +2188,8 @@ fn start_video(
     events: &dyn Fn(Event),
 ) {
     let mut chosen = None;
+    // What an earlier stream's decoder did.
+    shared.fell_back.store(false, Ordering::Relaxed);
     if let Some(index) = index {
         match decode::spawn_video(input, index, start, hardware, shared.clone()) {
             Ok(((queue, thread), device)) => {

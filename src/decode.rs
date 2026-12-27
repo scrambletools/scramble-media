@@ -19,6 +19,7 @@ use crate::info::{self, MediaInfo};
 use crate::player::{Quality, Shared};
 use crate::queue::{Closed, Item, PacketQueue};
 use crate::subtitle::{self, Cue, PictureCue, SubtitlePicture};
+use crate::trial::TriedDecoder;
 
 /// A Mac's pictures decoded by VideoToolbox itself, several at once.
 #[cfg(target_os = "macos")]
@@ -283,7 +284,7 @@ pub(crate) fn spawn_live_video(
     let (decoder, device) = live_decoder(codec, hardware)?;
     let queue = Arc::new(PacketQueue::default());
     let mut worker = VideoDecoder {
-        decoder: PictureDecoder::Ffmpeg(decoder),
+        decoder: PictureDecoder::Ffmpeg(TriedDecoder::trusted(decoder)),
         time_base: LIVE_TIME_BASE,
         start: 0.0,
         frame_duration: 1.0 / 30.0,
@@ -322,7 +323,7 @@ pub(crate) fn live_picture_size(codec: ffmpeg::codec::Id, data: &[u8]) -> Option
 /// A playing stream's picture decoder: FFmpeg's, or on a Mac VideoToolbox
 /// itself, which decodes several pictures at once.
 pub(crate) enum PictureDecoder {
-    Ffmpeg(ffmpeg::decoder::Video),
+    Ffmpeg(TriedDecoder),
     #[cfg(target_os = "macos")]
     Mac(decode_vt::VtDecoder),
 }
@@ -375,6 +376,16 @@ impl PictureDecoder {
             Self::Mac(decoder) => decoder.flush(),
         }
     }
+
+    /// Whether the processor took over from the graphics card since this
+    /// was last asked.
+    fn take_fell_back(&mut self) -> bool {
+        match self {
+            Self::Ffmpeg(decoder) => decoder.take_fell_back(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(_) => false,
+        }
+    }
 }
 
 /// The picture decoder for playing stream `index`: on a Mac with
@@ -403,19 +414,13 @@ pub(crate) fn picture_decoder(
 
 /// The picture decoder for stream `index`, on a graphics card when
 /// `hardware` and one opens: the decoder, the time base of its packets,
-/// and the card's API.
+/// and the card's API. Where only playing the stream can tell whether the
+/// card decodes it, the decoder is on trial.
 pub(crate) fn video_decoder(
     input: &ffmpeg::format::context::Input,
     index: usize,
     hardware: bool,
-) -> Result<
-    (
-        ffmpeg::decoder::Video,
-        ffmpeg::Rational,
-        Option<&'static str>,
-    ),
-    ffmpeg::Error,
-> {
+) -> Result<(TriedDecoder, ffmpeg::Rational, Option<&'static str>), ffmpeg::Error> {
     let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
     let (mut decoder, time_base) = open_decoder(input, index)?;
     let mut device = None;
@@ -448,25 +453,38 @@ pub(crate) fn video_decoder(
         Err(error) => return Err(error),
     };
     // A card can open FFmpeg's own AV1 decoder and still have no AV1
-    // decoder of its own, so it is tried on the stream's first picture.
-    if let Some(kind) = untried_av1
-        && let Some(decodes) = card_decodes_av1(&mut decoder, input, index)
-    {
-        CARD_AV1
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((kind, decodes));
-        if !decodes {
-            device = None;
-            decoder = open_decoder(input, index)?.0.video()?;
+    // decoder of its own, so it is tried on the stream's first picture: a
+    // file's before it plays, any other stream's as it does.
+    if let Some(kind) = untried_av1 {
+        match card_decodes_av1(&mut decoder, input, index) {
+            Some(decodes) => {
+                note_card_av1(kind, decodes);
+                if !decodes {
+                    device = None;
+                    decoder = open_decoder(input, index)?.0.video()?;
+                }
+            }
+            None => {
+                if let Ok(spare) = open_decoder(input, index).and_then(|(spare, _)| spare.video()) {
+                    let decoder = TriedDecoder::on_trial(decoder, spare, kind, note_card_av1);
+                    return Ok((decoder, time_base, device));
+                }
+            }
         }
     }
-    Ok((decoder, time_base, device))
+    Ok((TriedDecoder::trusted(decoder), time_base, device))
 }
 
 /// Whether the graphics card decoded AV1 streams of each kind tried, by
 /// profile, pixel format and size, so a card is tried once a run.
 static CARD_AV1: Mutex<Vec<(ffi::PictureKind, bool)>> = Mutex::new(Vec::new());
+
+fn note_card_av1(kind: ffi::PictureKind, decodes: bool) {
+    CARD_AV1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((kind, decodes));
+}
 
 fn card_av1(kind: ffi::PictureKind) -> Option<bool> {
     CARD_AV1
@@ -481,8 +499,9 @@ fn card_av1(kind: ffi::PictureKind) -> Option<bool> {
 /// stream `index` from its first key picture: only at a picture does it
 /// find out whether the card decodes AV1 at the stream's profile and
 /// depth. The file is read again from its start for it. None where it
-/// cannot be tried: a stream that is not a file, as network AV1, or no
-/// picture within the first few packets.
+/// cannot be tried: a stream that is not a file, as network AV1, which
+/// reading again would lose data of, or no picture within the first few
+/// packets.
 fn card_decodes_av1(
     decoder: &mut ffmpeg::decoder::Video,
     input: &ffmpeg::format::context::Input,
@@ -747,6 +766,9 @@ impl VideoDecoder {
     fn drain(&mut self, scaler: &mut Scaler) {
         let mut decoded = ffmpeg::frame::Video::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
+            if self.decoder.take_fell_back() {
+                self.shared.fell_back.store(true, Ordering::Relaxed);
+            }
             let frame = std::mem::replace(&mut decoded, ffmpeg::frame::Video::empty());
             self.deliver(frame, scaler);
             if self.shared.stopping() {
