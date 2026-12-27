@@ -1195,6 +1195,16 @@ impl Reading {
         true
     }
 
+    /// Whether enough is read ahead of `now` for now, so reading rests.
+    /// A wait for the source ends by this too: once reading rests, nothing
+    /// more comes to end it.
+    fn has_enough(&self, decoders: &Decoders, network: bool, now: f64) -> bool {
+        match &self.mixed {
+            Some(mixed) => mixed.has_enough(decoders),
+            None => decoders.has_enough(network, now),
+        }
+    }
+
     /// Whether every stream playing has read past the part's end.
     fn finished(&self, playing: &[usize]) -> bool {
         playing.iter().all(|stream| self.passed.contains(stream))
@@ -1759,7 +1769,7 @@ fn read(
         // or as far as it will.
         if shared.clock.waited().is_some()
             && (read_all
-                || decoders.has_enough(network, now)
+                || reading.has_enough(&decoders, network, now)
                 || read_to.is_some_and(|end| end - now >= READY))
         {
             shared.clock.end_wait();
@@ -1803,11 +1813,7 @@ fn read(
         }
         // Commands first, waiting for one only while there is nothing to
         // read for now, and not long while the timeline is dragged.
-        let idle = read_all
-            || match &reading.mixed {
-                Some(mixed) => mixed.has_enough(&decoders),
-                None => decoders.has_enough(network, now),
-            };
+        let idle = read_all || reading.has_enough(&decoders, network, now);
         let wait = if scrub.is_some() { 4 } else { 20 };
         let command = if idle {
             match commands.recv_timeout(Duration::from_millis(wait)) {
@@ -3003,5 +3009,111 @@ mod tests {
                 "named {named:?}: the player said what it decodes on"
             );
         }
+    }
+
+    /// Writes a movie of `seconds` to `path`, 60 pictures a second with
+    /// silent sound.
+    fn write_movie(path: &Path, seconds: i64) {
+        const PICTURES: i32 = 60;
+        const RATE: i32 = 48_000;
+        let mut output = ffmpeg::format::output(path).unwrap();
+
+        let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MPEG4).unwrap();
+        let mut video = ffmpeg::codec::Context::new_with_codec(codec)
+            .encoder()
+            .video()
+            .unwrap();
+        video.set_width(64);
+        video.set_height(64);
+        video.set_format(ffmpeg::format::Pixel::YUV420P);
+        video.set_time_base((1, PICTURES));
+        video.set_frame_rate(Some((PICTURES, 1)));
+        let mut video = video.open().unwrap();
+        output.add_stream(codec).unwrap().set_parameters(&video);
+
+        let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PCM_S16LE).unwrap();
+        let mut sound = ffmpeg::codec::Context::new_with_codec(codec)
+            .encoder()
+            .audio()
+            .unwrap();
+        let format = ffmpeg::format::Sample::I16(ffmpeg::format::sample::Type::Packed);
+        sound.set_rate(RATE);
+        sound.set_format(format);
+        sound.set_channel_layout(ffmpeg::ChannelLayout::MONO);
+        sound.set_time_base((1, RATE));
+        let mut sound = sound.open().unwrap();
+        output.add_stream(codec).unwrap().set_parameters(&sound);
+
+        output.write_header().unwrap();
+        let bases = [0, 1].map(|index| output.stream(index).unwrap().time_base());
+        let mut packet = ffmpeg::Packet::empty();
+        let samples = RATE / PICTURES;
+        for number in 0..seconds * i64::from(PICTURES) {
+            let mut picture = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+            for plane in 0..3 {
+                picture.data_mut(plane).fill(128);
+            }
+            picture.set_pts(Some(number));
+            video.send_frame(&picture).unwrap();
+            while video.receive_packet(&mut packet).is_ok() {
+                packet.set_stream(0);
+                packet.rescale_ts((1, PICTURES), bases[0]);
+                packet.write_interleaved(&mut output).unwrap();
+            }
+            let mut quiet =
+                ffmpeg::frame::Audio::new(format, samples as usize, ffmpeg::ChannelLayout::MONO);
+            quiet.set_rate(RATE as u32);
+            quiet.data_mut(0).fill(0);
+            quiet.set_pts(Some(number * i64::from(samples)));
+            sound.send_frame(&quiet).unwrap();
+            while sound.receive_packet(&mut packet).is_ok() {
+                packet.set_stream(1);
+                packet.rescale_ts((1, RATE), bases[1]);
+                packet.write_interleaved(&mut output).unwrap();
+            }
+        }
+        output.write_trailer().unwrap();
+    }
+
+    /// Plays a movie with `track` blank from `from` on, from `start`, and
+    /// checks that playback moves.
+    fn plays_with_blank(track: crate::edit::Track, from: f64, start: f64) {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("movie.mkv");
+        write_movie(&path, 6);
+        let mut edit = Edit::whole(6.0);
+        assert!(edit.replace_track(track, from, 6.0, Some(crate::edit::Feed::Blank)));
+        let options = Options {
+            hardware: false,
+            muted: true,
+            ..Options::default()
+        };
+        let player = Player::open(Source::File(path), options, |_| {});
+        player.set_edit(Some(Arc::new(edit)), Duration::from_secs_f64(start));
+        let until = Instant::now() + Duration::from_secs(10);
+        while player.position().as_secs_f64() < start + 0.3 {
+            assert!(
+                Instant::now() < until,
+                "{track:?} blank from {from} s, stuck: {:?}",
+                player.status()
+            );
+            player.picture();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_edit_with_its_sound_silenced_plays() {
+        plays_with_blank(crate::edit::Track::Sound, 0.0, 0.0);
+    }
+
+    #[test]
+    fn an_edit_plays_from_inside_its_silent_end() {
+        plays_with_blank(crate::edit::Track::Sound, 2.0, 3.0);
+    }
+
+    #[test]
+    fn an_edit_with_its_picture_blanked_plays() {
+        plays_with_blank(crate::edit::Track::Picture, 0.0, 0.0);
     }
 }
