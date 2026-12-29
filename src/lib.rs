@@ -3,6 +3,8 @@
 //! through the system's output device, and pictures are handed to the
 //! interface when the clock reaches them.
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod ass;
 pub mod audio;
 pub mod call;

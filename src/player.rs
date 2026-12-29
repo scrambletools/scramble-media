@@ -54,6 +54,12 @@ impl Source {
 
     /// The name to show: the file's name, or the address.
     pub fn name(&self) -> String {
+        #[cfg(target_os = "android")]
+        if let Source::File(path) = self
+            && let Some(name) = crate::android::name(path)
+        {
+            return name;
+        }
         match self {
             Source::File(path) => path
                 .file_name()
