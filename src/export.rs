@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -286,12 +286,9 @@ impl Export {
                         let _ = std::fs::remove_file(&temporary);
                     }
                     let result = result.and_then(|()| {
-                        std::fs::rename(&temporary, &job.destination)
+                        put_in_place(&temporary, &job.destination)
                             .map(|()| job.destination.clone())
-                            .map_err(|error| {
-                                let _ = std::fs::remove_file(&temporary);
-                                ExportError::Failed(error.to_string())
-                            })
+                            .map_err(|error| ExportError::Failed(error.to_string()))
                     });
                     events(ExportEvent::Finished(result));
                 })
@@ -315,18 +312,56 @@ impl Drop for Export {
 }
 
 /// Where an export is written until it is done: a hidden file beside the
-/// one asked for, ending as it does, so a file of that name stays until
-/// it is replaced whole.
+/// one asked for, so a file of that name stays until it is replaced
+/// whole. Where only the file itself may be made there, as in the Mac App
+/// Store's sandbox after a save dialog, it is one among the system's
+/// temporary files.
 pub(crate) fn temporary_path(destination: &Path) -> PathBuf {
+    let beside = destination.with_file_name(temporary_name(destination, ""));
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&beside);
+    match made {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            static NUMBER: AtomicUsize = AtomicUsize::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            let tag = format!(".{}-{number}", std::process::id());
+            std::env::temp_dir().join(temporary_name(destination, &tag))
+        }
+        _ => beside,
+    }
+}
+
+/// The hidden name `destination` has until it is done, ending as it does.
+fn temporary_name(destination: &Path, tag: &str) -> String {
     let stem = destination
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export".to_owned());
-    let name = match destination.extension() {
-        Some(extension) => format!(".{stem}.part.{}", extension.to_string_lossy()),
-        None => format!(".{stem}.part"),
-    };
-    destination.with_file_name(name)
+    match destination.extension() {
+        Some(extension) => format!(".{stem}{tag}.part.{}", extension.to_string_lossy()),
+        None => format!(".{stem}{tag}.part"),
+    }
+}
+
+/// Puts what was written to `temporary` at `destination`, and leaves
+/// nothing behind where it cannot.
+pub(crate) fn put_in_place(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    let moved = std::fs::rename(temporary, destination).or_else(|error| {
+        if temporary.parent() == destination.parent() {
+            return Err(error);
+        }
+        // From the temporary files, perhaps on another disk.
+        std::fs::copy(temporary, destination)?;
+        let _ = std::fs::remove_file(temporary);
+        Ok(())
+    });
+    if moved.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    moved
 }
 
 /// The encoders to try for `format` on this system, best first: the
@@ -1960,9 +1995,49 @@ mod tests {
         assert_eq!(muxer(Path::new("a.m4a")), "ipod");
         assert_eq!(muxer(Path::new("a")), "mp4");
         assert_eq!(
-            temporary_path(Path::new("/tmp/clip.mp4")),
-            Path::new("/tmp/.clip.part.mp4")
+            temporary_name(Path::new("/tmp/clip.mp4"), ""),
+            ".clip.part.mp4"
         );
+    }
+
+    #[test]
+    fn a_file_is_written_beside_its_place_then_moved_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("clip.mp4");
+        std::fs::write(&destination, "old").unwrap();
+        let temporary = temporary_path(&destination);
+        assert_eq!(temporary, dir.path().join(".clip.part.mp4"));
+        std::fs::write(&temporary, "new").unwrap();
+        put_in_place(&temporary, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        assert!(!temporary.exists());
+    }
+
+    /// As in a sandbox that lets plaa make only the file chosen. Root may
+    /// write anywhere, so there the folder does not refuse.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_takes_no_other_file_leaves_it_among_the_temporary_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("clip.mp4");
+        std::fs::write(&destination, "old").unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        if std::fs::write(dir.path().join("probe"), "").is_ok() {
+            allow(0o755);
+            return;
+        }
+        let temporary = temporary_path(&destination);
+        assert_eq!(temporary.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::write(&temporary, "new").unwrap();
+        let finished = put_in_place(&temporary, &destination);
+        allow(0o755);
+        finished.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        assert!(!temporary.exists());
     }
 
     #[test]

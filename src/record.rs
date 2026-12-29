@@ -343,7 +343,8 @@ impl Microphone {
                     let written = write(&shared, &temporary, (sound, quality), &finish);
                     *shared.waiting() = None;
                     let result = written.map_err(|error| error.to_string()).and_then(|()| {
-                        std::fs::rename(&temporary, &destination).map_err(|error| error.to_string())
+                        export::put_in_place(&temporary, &destination)
+                            .map_err(|error| error.to_string())
                     });
                     if result.is_err() {
                         let _ = std::fs::remove_file(&temporary);
