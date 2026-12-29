@@ -238,16 +238,27 @@ impl Microphone {
         // until told to stop.
         let input = std::thread::Builder::new()
             .name("plaa-microphone".into())
-            .spawn(move || match open_stream(device.as_deref(), period) {
-                Ok((stream, shared, name)) => {
-                    let _ = sender.send(Ok((shared.clone(), name)));
-                    while !shared.stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(50));
+            .spawn(move || {
+                // Held until the stream is gone.
+                #[cfg(target_os = "ios")]
+                let _listening = match crate::listening_ios::Listening::start() {
+                    Ok(listening) => listening,
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        return;
                     }
-                    drop(stream);
-                }
-                Err(error) => {
-                    let _ = sender.send(Err(error));
+                };
+                match open_stream(device.as_deref(), period) {
+                    Ok((stream, shared, name)) => {
+                        let _ = sender.send(Ok((shared.clone(), name)));
+                        while !shared.stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        drop(stream);
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                    }
                 }
             })
             .map_err(|error| error.to_string())?;

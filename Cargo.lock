@@ -1294,6 +1294,7 @@ dependencies = [
  "libloading 0.9.1",
  "objc2",
  "objc2-av-foundation",
+ "objc2-avf-audio",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-media",
