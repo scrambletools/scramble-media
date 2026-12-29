@@ -772,6 +772,45 @@ pub fn is_hdr(stream: &ffmpeg::format::stream::Stream) -> bool {
     }
 }
 
+/// An open encoder's header, for files that keep it apart from the
+/// packets.
+pub fn encoder_extradata(encoder: &ffmpeg::encoder::video::Encoder) -> Option<Vec<u8>> {
+    // SAFETY: the encoder's context is valid while borrowed, and its extra
+    // data is `extradata_size` bytes when not null.
+    unsafe {
+        let context = encoder.as_ptr();
+        if (*context).extradata.is_null() {
+            return None;
+        }
+        let size = usize::try_from((*context).extradata_size).ok()?;
+        Some(std::slice::from_raw_parts((*context).extradata, size).to_vec())
+    }
+}
+
+/// Gives an open encoder that has none the header of another just like it.
+pub fn set_encoder_extradata(encoder: &mut ffmpeg::encoder::video::Encoder, header: &[u8]) {
+    let Ok(size) = i32::try_from(header.len()) else {
+        return;
+    };
+    // SAFETY: the encoder's context is valid while borrowed. It frees its
+    // extra data as it closes, which FFmpeg allocates here with the padding
+    // its readers expect.
+    unsafe {
+        let context = encoder.as_mut_ptr();
+        if !(*context).extradata.is_null() {
+            return;
+        }
+        let data =
+            ffi::av_mallocz(header.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize).cast::<u8>();
+        if data.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(header.as_ptr(), data, header.len());
+        (*context).extradata = data;
+        (*context).extradata_size = size;
+    }
+}
+
 /// Gives an encoder about to open the colors of a stream's pictures:
 /// their range, primaries, transfer and matrix.
 pub fn copy_colors(stream: &ffmpeg::format::stream::Stream, encoder: &mut ffmpeg::codec::Context) {
