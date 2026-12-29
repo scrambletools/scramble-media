@@ -369,12 +369,15 @@ pub(crate) fn put_in_place(temporary: &Path, destination: &Path) -> std::io::Res
 pub(crate) fn candidates(format: Format) -> Vec<Encoder> {
     let hardware: &[&str] = match format {
         Format::H264 if cfg!(target_vendor = "apple") => &["h264_videotoolbox"],
+        Format::H264 if cfg!(target_os = "android") => &["h264_mediacodec"],
         Format::H264 if cfg!(windows) => &["h264_nvenc", "h264_amf", "h264_qsv"],
         Format::H264 => &["h264_nvenc", "h264_vaapi", "h264_qsv"],
         Format::Hevc if cfg!(target_vendor = "apple") => &["hevc_videotoolbox"],
+        Format::Hevc if cfg!(target_os = "android") => &["hevc_mediacodec"],
         Format::Hevc if cfg!(windows) => &["hevc_nvenc", "hevc_amf", "hevc_qsv"],
         Format::Hevc => &["hevc_nvenc", "hevc_vaapi", "hevc_qsv"],
         Format::Av1 if cfg!(target_vendor = "apple") => &[],
+        Format::Av1 if cfg!(target_os = "android") => &["av1_mediacodec"],
         Format::Av1 if cfg!(windows) => &["av1_nvenc", "av1_amf", "av1_qsv"],
         Format::Av1 => &["av1_nvenc", "av1_vaapi", "av1_qsv"],
         Format::Gif | Format::Sound(_) => &[],
@@ -409,7 +412,7 @@ fn gif_parts() -> bool {
 }
 
 /// The encoder an export to `format` of `size` pictures would use, on a
-/// graphics card only when `hardware` allows, or on a Mac when nothing
+/// graphics card only when `hardware` allows, or on a Mac or phone when nothing
 /// else encodes the format: the first that opens, as
 /// cards have sizes they cannot encode, in ten bits for `hdr` pictures.
 /// Asking again gives the answer found the first time.
@@ -445,11 +448,15 @@ pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> O
     let chosen = if hardware {
         cards.into_iter().chain(processor).find(opens)
     } else {
-        // An FFmpeg without x264 and x265 leaves a Mac only its own
-        // encoders, which are better than none.
+        // An FFmpeg without x264 and x265 leaves a Mac or a phone only its
+        // own encoders, which are better than none.
         processor
             .into_iter()
-            .chain(cards.into_iter().filter(|_| cfg!(target_vendor = "apple")))
+            .chain(
+                cards
+                    .into_iter()
+                    .filter(|_| cfg!(any(target_vendor = "apple", target_os = "android"))),
+            )
             .find(opens)
     };
     FOUND
@@ -562,6 +569,11 @@ pub(crate) fn open_video(
     } else {
         None
     };
+    if candidate.name.ends_with("_mediacodec") {
+        // Android counts key pictures in whole seconds: every other one.
+        let rate = f64::from(picture.rate).max(1.0);
+        encoder.set_gop((rate * 2.0).ceil() as u32);
+    }
     let (options, bit_rate) = quality(candidate.name, format, picture);
     if let Some(bit_rate) = bit_rate {
         encoder.set_bit_rate(bit_rate);
@@ -620,6 +632,9 @@ fn quality(
     } else if name.ends_with("_vaapi") {
         options.set("rc_mode", "QVBR");
         options.set("global_quality", &level.to_string());
+        bit_rate = Some(estimate);
+    } else if name.ends_with("_mediacodec") {
+        options.set("bitrate_mode", "vbr");
         bit_rate = Some(estimate);
     } else if name.ends_with("_videotoolbox") {
         if live {

@@ -422,6 +422,10 @@ pub(crate) fn video_decoder(
     hardware: bool,
 ) -> Result<(TriedDecoder, ffmpeg::Rational, Option<&'static str>), ffmpeg::Error> {
     let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
+    #[cfg(target_os = "android")]
+    if hardware && let Some(decoder) = phone_decoder(input, index)? {
+        return Ok((decoder, stream.time_base(), Some("mediacodec")));
+    }
     let (mut decoder, time_base) = open_decoder(input, index)?;
     let mut device = None;
     let mut untried_av1 = None;
@@ -473,6 +477,47 @@ pub(crate) fn video_decoder(
         }
     }
     Ok((TriedDecoder::trusted(decoder), time_base, device))
+}
+
+/// An Android phone's own decoder for stream `index`, through MediaCodec,
+/// on trial, as phones differ in what theirs take. None where FFmpeg has
+/// none for the codec, and for pictures of more than 8 bits, which FFmpeg
+/// does not take from MediaCodec as they are.
+#[cfg(target_os = "android")]
+fn phone_decoder(
+    input: &ffmpeg::format::context::Input,
+    index: usize,
+) -> Result<Option<TriedDecoder>, ffmpeg::Error> {
+    use ffmpeg::codec::Id;
+    let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
+    let name = match stream.parameters().id() {
+        Id::H264 => "h264_mediacodec",
+        Id::HEVC => "hevc_mediacodec",
+        Id::VP8 => "vp8_mediacodec",
+        Id::VP9 => "vp9_mediacodec",
+        Id::AV1 => "av1_mediacodec",
+        _ => return Ok(None),
+    };
+    let kind = ffi::picture_kind(&stream);
+    if !ffi::eight_bits(kind) || ffmpeg::codec::decoder::find_by_name(name).is_none() {
+        return Ok(None);
+    }
+    let Ok(decoder) =
+        open_decoder_with(input, index, Some(name)).and_then(|(decoder, _)| decoder.video())
+    else {
+        return Ok(None);
+    };
+    let spare = open_decoder(input, index)?.0.video()?;
+    Ok(Some(TriedDecoder::on_trial(
+        decoder,
+        spare,
+        kind,
+        |_, decodes| {
+            if !decodes {
+                eprintln!("plaa: the phone's own decoder did not take this video");
+            }
+        },
+    )))
 }
 
 /// Whether the graphics card decoded AV1 streams of each kind tried, by

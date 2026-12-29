@@ -8,6 +8,8 @@ pub mod android;
 mod ass;
 pub mod audio;
 pub mod call;
+#[cfg(target_os = "android")]
+mod camera_android;
 pub mod capture;
 pub mod clock;
 pub mod coded;
