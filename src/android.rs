@@ -1,6 +1,4 @@
-//! Android's files: apps hand one another `content://` addresses, which
-//! FFmpeg opens through the Java machine it is given here. An address says
-//! nothing of the file's name, so the app says what each is called.
+//! Android's `content://` files, which FFmpeg opens through the Java machine.
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
@@ -17,13 +15,8 @@ unsafe extern "C" {
 
 static NAMES: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
-/// Gives FFmpeg the Java machine and the app, for `content://` files and
-/// the phone's own decoders and encoders.
-///
-/// # Safety
-///
-/// `vm` is the process's `JavaVM`, and `context` a global reference to an
-/// `android.content.Context` that is never let go of.
+/// `vm` must be the process's `JavaVM`, and `context` a global reference to a `Context` that is never freed.
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn set_java(vm: *mut c_void, context: *mut c_void) {
     // SAFETY: both live as long as the process, as the caller promises.
     unsafe {
@@ -32,7 +25,6 @@ pub unsafe fn set_java(vm: *mut c_void, context: *mut c_void) {
     }
 }
 
-/// Says what the file at the `content://` address `path` is called.
 pub fn set_name(path: PathBuf, name: String) {
     NAMES
         .lock()
@@ -41,7 +33,6 @@ pub fn set_name(path: PathBuf, name: String) {
         .insert(path, name);
 }
 
-/// What `path` is called, where the app said.
 pub fn name(path: &Path) -> Option<String> {
     NAMES
         .lock()

@@ -479,10 +479,7 @@ pub(crate) fn video_decoder(
     Ok((TriedDecoder::trusted(decoder), time_base, device))
 }
 
-/// An Android phone's own decoder for stream `index`, through MediaCodec,
-/// on trial, as phones differ in what theirs take. None where FFmpeg has
-/// none for the codec, and for pictures of more than 8 bits, which FFmpeg
-/// does not take from MediaCodec as they are.
+/// Only 8 bits, as FFmpeg does not take more from MediaCodec as they are.
 #[cfg(target_os = "android")]
 fn phone_decoder(
     input: &ffmpeg::format::context::Input,
