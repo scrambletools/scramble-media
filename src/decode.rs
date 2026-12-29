@@ -22,10 +22,10 @@ use crate::subtitle::{self, Cue, PictureCue, SubtitlePicture};
 use crate::trial::TriedDecoder;
 
 /// A Mac's pictures decoded by VideoToolbox itself, several at once.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "decode_vt.rs"]
 mod decode_vt;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use decode_vt::{Surface, surface_of, wrap as wrap_pixels};
 
 /// A still picture as RGBA, such as cover art.
@@ -324,7 +324,7 @@ pub(crate) fn live_picture_size(codec: ffmpeg::codec::Id, data: &[u8]) -> Option
 /// itself, which decodes several pictures at once.
 pub(crate) enum PictureDecoder {
     Ffmpeg(TriedDecoder),
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Mac(decode_vt::VtDecoder),
 }
 
@@ -332,7 +332,7 @@ impl PictureDecoder {
     fn width(&self) -> u32 {
         match self {
             Self::Ffmpeg(decoder) => decoder.width(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.width(),
         }
     }
@@ -340,7 +340,7 @@ impl PictureDecoder {
     fn height(&self) -> u32 {
         match self {
             Self::Ffmpeg(decoder) => decoder.height(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.height(),
         }
     }
@@ -348,7 +348,7 @@ impl PictureDecoder {
     fn send_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
         match self {
             Self::Ffmpeg(decoder) => decoder.send_packet(packet),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.send_packet(packet),
         }
     }
@@ -356,7 +356,7 @@ impl PictureDecoder {
     fn send_eof(&mut self) -> Result<(), ffmpeg::Error> {
         match self {
             Self::Ffmpeg(decoder) => decoder.send_eof(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.send_eof(),
         }
     }
@@ -364,7 +364,7 @@ impl PictureDecoder {
     fn receive_frame(&mut self, frame: &mut ffmpeg::frame::Video) -> Result<(), ffmpeg::Error> {
         match self {
             Self::Ffmpeg(decoder) => decoder.receive_frame(frame),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.receive_frame(frame),
         }
     }
@@ -372,7 +372,7 @@ impl PictureDecoder {
     fn flush(&mut self) {
         match self {
             Self::Ffmpeg(decoder) => decoder.flush(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(decoder) => decoder.flush(),
         }
     }
@@ -382,7 +382,7 @@ impl PictureDecoder {
     fn take_fell_back(&mut self) -> bool {
         match self {
             Self::Ffmpeg(decoder) => decoder.take_fell_back(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Self::Mac(_) => false,
         }
     }
@@ -396,7 +396,7 @@ pub(crate) fn picture_decoder(
     index: usize,
     hardware: bool,
 ) -> Result<(PictureDecoder, ffmpeg::Rational, Option<&'static str>), ffmpeg::Error> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if hardware {
         let stream = input.stream(index).ok_or(ffmpeg::Error::StreamNotFound)?;
         let time_base = stream.time_base();

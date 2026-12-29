@@ -178,7 +178,7 @@ impl Sound {
     /// encoder where there is one, as it sounds better.
     fn encoders(self, quality: u32) -> &'static [&'static str] {
         match self {
-            Sound::Aac if cfg!(target_os = "macos") => &["aac_at", "aac"],
+            Sound::Aac if cfg!(target_vendor = "apple") => &["aac_at", "aac"],
             Sound::Aac => &["aac"],
             Sound::Mp3 => &["libmp3lame"],
             Sound::Opus => &["libopus"],
@@ -368,13 +368,13 @@ pub(crate) fn put_in_place(temporary: &Path, destination: &Path) -> std::io::Res
 /// graphics cards' APIs, then the processor's.
 pub(crate) fn candidates(format: Format) -> Vec<Encoder> {
     let hardware: &[&str] = match format {
-        Format::H264 if cfg!(target_os = "macos") => &["h264_videotoolbox"],
+        Format::H264 if cfg!(target_vendor = "apple") => &["h264_videotoolbox"],
         Format::H264 if cfg!(windows) => &["h264_nvenc", "h264_amf", "h264_qsv"],
         Format::H264 => &["h264_nvenc", "h264_vaapi", "h264_qsv"],
-        Format::Hevc if cfg!(target_os = "macos") => &["hevc_videotoolbox"],
+        Format::Hevc if cfg!(target_vendor = "apple") => &["hevc_videotoolbox"],
         Format::Hevc if cfg!(windows) => &["hevc_nvenc", "hevc_amf", "hevc_qsv"],
         Format::Hevc => &["hevc_nvenc", "hevc_vaapi", "hevc_qsv"],
-        Format::Av1 if cfg!(target_os = "macos") => &[],
+        Format::Av1 if cfg!(target_vendor = "apple") => &[],
         Format::Av1 if cfg!(windows) => &["av1_nvenc", "av1_amf", "av1_qsv"],
         Format::Av1 => &["av1_nvenc", "av1_vaapi", "av1_qsv"],
         Format::Gif | Format::Sound(_) => &[],
@@ -449,7 +449,7 @@ pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> O
         // encoders, which are better than none.
         processor
             .into_iter()
-            .chain(cards.into_iter().filter(|_| cfg!(target_os = "macos")))
+            .chain(cards.into_iter().filter(|_| cfg!(target_vendor = "apple")))
             .find(opens)
     };
     FOUND

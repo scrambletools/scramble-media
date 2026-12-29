@@ -165,7 +165,7 @@ pub(crate) fn most_a_picture(rate: u32) -> usize {
 
 /// The H.264 encoders tried for a camera whose own coding cannot go out
 /// as it is, the quickest first: the Mac's own, then x264.
-const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_os = "macos") {
+const LOW_DELAY_ENCODERS: &[&str] = if cfg!(target_vendor = "apple") {
     &["h264_videotoolbox", "libx264"]
 } else {
     &["libx264"]
@@ -617,7 +617,7 @@ pub struct EncodedCamera {
     frames: Option<Arc<crate::capture::Frames>>,
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     _mac: Option<crate::capture::camera_avf::Encoding>,
 }
 
@@ -661,7 +661,7 @@ impl EncodedCamera {
         )
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
     fn open_with(
         camera: &Camera,
         coding: Coding,
@@ -672,7 +672,7 @@ impl EncodedCamera {
         shown: Option<Box<dyn FnMut(crate::VideoFrame) + Send>>,
     ) -> Result<Self, String> {
         let picture = Arc::new(Mutex::new(picture));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if camera.input == "avfoundation" {
             match crate::capture::camera_avf::Encoding::open(
                 camera,
@@ -734,7 +734,7 @@ impl EncodedCamera {
             frames: Some(frames),
             quit,
             thread: Some(thread),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             _mac: None,
         })
     }

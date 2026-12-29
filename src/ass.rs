@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use crate::subtitle::SubtitlePicture;
 
 /// The names libass goes by on each system, most likely first: on macOS
-/// the copy plaa.app carries first.
+/// and iOS the copy plaa.app carries first.
 const NAMES: &[&str] = if cfg!(target_os = "macos") {
     &[
         "@executable_path/../Frameworks/libass.9.dylib",
@@ -17,6 +17,11 @@ const NAMES: &[&str] = if cfg!(target_os = "macos") {
         "/opt/homebrew/lib/libass.9.dylib",
         "/usr/local/lib/libass.9.dylib",
         "libass.dylib",
+    ]
+} else if cfg!(target_os = "ios") {
+    &[
+        "@executable_path/Frameworks/libass.framework/libass",
+        "@executable_path/Frameworks/libass.9.dylib",
     ]
 } else if cfg!(windows) {
     &["libass-9.dll", "ass-9.dll", "ass.dll", "libass.dll"]

@@ -78,7 +78,7 @@ pub struct VideoFrame {
     frame: ffmpeg::frame::Video,
     /// On a Mac, the decoder's own pixel buffer the planes are, for the
     /// interface to hand to Metal as it is.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     surface: Option<crate::decode::Surface>,
 }
 
@@ -199,7 +199,7 @@ impl VideoFrame {
             quarter_turns,
             layout,
             colors,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             surface: crate::decode::surface_of(&frame),
             frame,
         })
@@ -209,7 +209,7 @@ impl VideoFrame {
     /// decoded the picture and nothing made another of it: valid while
     /// this picture lives, so the interface keeps it while the card reads
     /// the buffer.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn surface(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         self.surface.map(|surface| surface.as_ptr())
     }

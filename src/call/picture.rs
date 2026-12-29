@@ -70,7 +70,7 @@ impl std::fmt::Display for Candidate {
 /// The encoders to try on this computer, the best first, ending with
 /// OpenH264 from `openh264` when given.
 pub fn candidates(openh264: Option<&Path>) -> Vec<Candidate> {
-    let mut found: Vec<Candidate> = if cfg!(target_os = "macos") {
+    let mut found: Vec<Candidate> = if cfg!(target_vendor = "apple") {
         vec![Candidate::Ffmpeg("h264_videotoolbox")]
     } else if cfg!(windows) {
         ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"]

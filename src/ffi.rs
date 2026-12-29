@@ -23,7 +23,7 @@ const DEVICES: &[ffi::AVHWDeviceType] = {
             AV_HWDEVICE_TYPE_CUDA,
             AV_HWDEVICE_TYPE_DXVA2,
         ]
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(target_vendor = "apple") {
         &[AV_HWDEVICE_TYPE_VIDEOTOOLBOX]
     } else {
         &[]
@@ -945,7 +945,7 @@ pub fn version() -> String {
 
 /// The video devices input `format` lists: the name it opens each by, and
 /// the one people know it by. None where it lists none, as some cannot.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn video_sources(format: &ffmpeg::format::Input) -> Vec<(String, String)> {
     let text = |pointer: *const std::ffi::c_char| {
         // SAFETY: a C string FFmpeg set, or null.

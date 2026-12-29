@@ -77,7 +77,7 @@ struct Waiting {
 /// faster one keeps them as evenly as its own come. Unused where no
 /// capture hands pictures over yet.
 #[cfg_attr(
-    not(any(target_os = "linux", windows, target_os = "macos")),
+    not(any(target_os = "linux", windows, target_vendor = "apple")),
     allow(dead_code)
 )]
 struct Pace {
@@ -90,7 +90,7 @@ struct Pace {
 /// The credit a picture takes to be kept: most of one picture, so one
 /// that comes a little early still is.
 #[cfg_attr(
-    not(any(target_os = "linux", windows, target_os = "macos")),
+    not(any(target_os = "linux", windows, target_vendor = "apple")),
     allow(dead_code)
 )]
 const CREDIT_TO_KEEP: f64 = 0.75;
@@ -98,13 +98,13 @@ const CREDIT_TO_KEEP: f64 = 0.75;
 /// that came late leaves the next its due, but a still screen saves next
 /// to nothing up for later.
 #[cfg_attr(
-    not(any(target_os = "linux", windows, target_os = "macos")),
+    not(any(target_os = "linux", windows, target_vendor = "apple")),
     allow(dead_code)
 )]
 const MOST_CREDIT: f64 = 1.25;
 
 #[cfg_attr(
-    not(any(target_os = "linux", windows, target_os = "macos")),
+    not(any(target_os = "linux", windows, target_vendor = "apple")),
     allow(dead_code)
 )]
 impl Pace {
@@ -278,8 +278,8 @@ pub struct Capture {
     #[cfg(target_os = "macos")]
     capture: Option<screen_capture_kit::Capture>,
     camera: Option<camera_capture::Capture>,
-    /// A Mac's camera, through AVFoundation.
-    #[cfg(target_os = "macos")]
+    /// A Mac's, iPhone's or iPad's camera, through AVFoundation.
+    #[cfg(target_vendor = "apple")]
     mac_camera: Option<camera_avf::Capture>,
 }
 
@@ -312,9 +312,9 @@ pub fn cameras() -> Vec<Camera> {
 }
 
 fn listed_cameras() -> Vec<Camera> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return camera_macos::cameras();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let input = if cfg!(windows) { "dshow" } else { "v4l2" };
         let Some(format) = camera_capture::device_input(input) else {
@@ -348,7 +348,7 @@ fn listed_cameras() -> Vec<Camera> {
 /// The name of a camera as its driver describes it, without the second
 /// copy cut short that Linux's adds, as in `Anker PowerConf C200: Anker
 /// Pow`.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 fn camera_name(description: &str) -> Option<String> {
     let description = description.trim();
     if description.is_empty() {
@@ -370,12 +370,12 @@ pub struct Preview {
     pub count: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "camera_macos.rs"]
 mod camera_macos;
 
 /// A Mac's cameras through AVFoundation itself, at the rate they give.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "camera_avf.rs"]
 pub(crate) mod camera_avf;
 
@@ -434,7 +434,7 @@ impl Capture {
         });
         // A Mac's camera through AVFoundation, at the rate it gives;
         // FFmpeg's input where that will not open it.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if camera.input == "avfoundation" {
             match camera_avf::Capture::open(camera, frames.clone(), shared.clone()) {
                 Ok(capture) => {
@@ -461,7 +461,7 @@ impl Capture {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             capture: None,
             camera: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             mac_camera: None,
         }
     }
@@ -637,7 +637,7 @@ impl Drop for Capture {
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         drop(self.capture.take());
         drop(self.camera.take());
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(self.mac_camera.take());
     }
 }
