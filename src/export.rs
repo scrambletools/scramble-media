@@ -409,7 +409,8 @@ fn gif_parts() -> bool {
 }
 
 /// The encoder an export to `format` of `size` pictures would use, on a
-/// graphics card only when `hardware` allows: the first that opens, as
+/// graphics card only when `hardware` allows, or on a Mac when nothing
+/// else encodes the format: the first that opens, as
 /// cards have sizes they cannot encode, in ten bits for `hdr` pictures.
 /// Asking again gives the answer found the first time.
 pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> Option<Encoder> {
@@ -435,12 +436,22 @@ pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> O
         ten_bit: hdr,
         live: false,
     };
-    let chosen = candidates(format)
+    let opens = |candidate: &Encoder| {
+        open_video(*candidate, format, &picture, Colors::Unknown, false).is_some()
+    };
+    let (cards, processor): (Vec<_>, Vec<_>) = candidates(format)
         .into_iter()
-        .filter(|candidate| hardware || !candidate.hardware)
-        .find(|candidate| {
-            open_video(*candidate, format, &picture, Colors::Unknown, false).is_some()
-        });
+        .partition(|candidate| candidate.hardware);
+    let chosen = if hardware {
+        cards.into_iter().chain(processor).find(opens)
+    } else {
+        // An FFmpeg without x264 and x265 leaves a Mac only its own
+        // encoders, which are better than none.
+        processor
+            .into_iter()
+            .chain(cards.into_iter().filter(|_| cfg!(target_os = "macos")))
+            .find(opens)
+    };
     FOUND
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
