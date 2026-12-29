@@ -213,6 +213,12 @@ impl Frames {
         }
     }
 
+    /// Whether every picture is taken, for a recording.
+    #[cfg(target_os = "android")]
+    pub fn recording(&self) -> bool {
+        self.waiting().queue.is_some()
+    }
+
     /// Starts taking every picture, the last one kept first.
     /// Keeping them to at most one each `every`, when given.
     pub(crate) fn start(&self, every: Option<Duration>) {
@@ -314,7 +320,9 @@ pub fn cameras() -> Vec<Camera> {
 fn listed_cameras() -> Vec<Camera> {
     #[cfg(target_vendor = "apple")]
     return camera_macos::cameras();
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_os = "android")]
+    return crate::camera_android::cameras();
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
     {
         let input = if cfg!(windows) { "dshow" } else { "v4l2" };
         let Some(format) = camera_capture::device_input(input) else {
@@ -348,7 +356,7 @@ fn listed_cameras() -> Vec<Camera> {
 /// The name of a camera as its driver describes it, without the second
 /// copy cut short that Linux's adds, as in `Anker PowerConf C200: Anker
 /// Pow`.
-#[cfg_attr(target_vendor = "apple", allow(dead_code))]
+#[cfg_attr(any(target_vendor = "apple", target_os = "android"), allow(dead_code))]
 fn camera_name(description: &str) -> Option<String> {
     let description = description.trim();
     if description.is_empty() {
@@ -1048,6 +1056,7 @@ mod camera_capture {
                 ],
                 vec![("pixel_format", "nv12"), ("framerate", "30")],
             ],
+            "android_camera" => vec![vec![("video_size", "1920x1080"), ("framerate", "30")]],
             _ => vec![vec![]],
         }
     }
@@ -1073,7 +1082,16 @@ mod camera_capture {
                     .spawn(move || match open(&camera) {
                         Ok(opened) => {
                             let _ = ready.send(Ok(()));
-                            run(opened, &frames, &shared, &quit);
+                            #[cfg(target_os = "android")]
+                            let upright = crate::camera_android::Upright::new(&camera.id);
+                            run(
+                                opened,
+                                &frames,
+                                &shared,
+                                &quit,
+                                #[cfg(target_os = "android")]
+                                upright,
+                            );
                         }
                         Err(error) => {
                             let _ = ready.send(Err(error));
@@ -1135,6 +1153,9 @@ mod camera_capture {
             for (key, value) in options {
                 dictionary.set(key, value);
             }
+            if cfg!(target_os = "android") && camera.input == "android_camera" {
+                dictionary.set("camera_index", &camera.id);
+            }
             let input = match ffmpeg::format::open_with(&camera.id, &format, dictionary) {
                 Ok(ffmpeg::format::context::Context::Input(input)) => input,
                 Ok(_) => continue,
@@ -1161,6 +1182,7 @@ mod camera_capture {
         frames: &Frames,
         shared: &CaptureShared,
         quit: &AtomicBool,
+        #[cfg(target_os = "android")] mut upright: crate::camera_android::Upright,
     ) {
         let mut decoded = ffmpeg::frame::Video::empty();
         let mut previewer: Option<((u32, u32, Pixel), scaling::Context)> = None;
@@ -1192,6 +1214,13 @@ mod camera_capture {
             while decoder.receive_frame(&mut decoded).is_ok() {
                 // When the camera took it, as it stamped it, else now.
                 let at = stamps.taken(decoded.timestamp(), time_base);
+                #[cfg(target_os = "android")]
+                {
+                    if !frames.recording() {
+                        upright.follow();
+                    }
+                    decoded = upright.turn(decoded);
+                }
                 let shape = (decoded.width(), decoded.height(), decoded.format());
                 *shared.size.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some((shape.0, shape.1));

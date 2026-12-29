@@ -592,6 +592,18 @@ pub fn picture_kind(stream: &ffmpeg::format::stream::Stream) -> PictureKind {
     }
 }
 
+/// Whether a stream's pictures of `kind` have 8 bits a color.
+#[cfg(target_os = "android")]
+pub fn eight_bits(kind: PictureKind) -> bool {
+    // SAFETY: FFmpeg gives null for a format it does not know, and a
+    // static description otherwise; the format came from FFmpeg.
+    unsafe {
+        let format = std::mem::transmute::<i32, ffi::AVPixelFormat>(kind.1);
+        let descriptor = ffi::av_pix_fmt_desc_get(format);
+        !descriptor.is_null() && (*descriptor).comp[0].depth == 8
+    }
+}
+
 /// The file name or address `input` was opened from.
 pub fn input_url(input: &ffmpeg::format::context::Input) -> Option<String> {
     // SAFETY: the context lives while it is borrowed, and its url is a
@@ -945,7 +957,7 @@ pub fn version() -> String {
 
 /// The video devices input `format` lists: the name it opens each by, and
 /// the one people know it by. None where it lists none, as some cannot.
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 pub fn video_sources(format: &ffmpeg::format::Input) -> Vec<(String, String)> {
     let text = |pointer: *const std::ffi::c_char| {
         // SAFETY: a C string FFmpeg set, or null.
