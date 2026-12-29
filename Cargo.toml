@@ -63,6 +63,8 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = ["
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace", "CGDirectDisplay"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
-# Asks iOS for the microphone.
 [target.'cfg(target_os = "ios")'.dependencies]
+# Asks iOS for the microphone.
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
+# Which way up the device is held, for its cameras.
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["objc2-core-foundation", "objc2-quartz-core"] }
