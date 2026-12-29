@@ -227,18 +227,11 @@ impl Session {
     }
 }
 
-/// Has the pictures come the way up the phone or tablet is held as the
-/// camera opens: its sensor's own way up is that of the device on its
-/// side. They stay so until the camera is opened again, as a recording
-/// keeps one shape.
-///
-/// # Safety
-/// The output is in a session with the device, which is not yet running.
+/// The output must be in a session with the device that is not yet running.
 #[cfg(target_os = "ios")]
 unsafe fn stand_upright(device: &AVCaptureDevice, output: &AVCaptureVideoDataOutput) {
     use objc2_av_foundation::{AVCaptureDeviceRotationCoordinator, AVMediaTypeVideo};
-    // SAFETY: as the caller ensures; the angle is set only where the
-    // connection takes it, as another throws.
+    // SAFETY: as the caller ensures; an angle the connection does not take would throw.
     unsafe {
         let Some(connection) =
             AVMediaTypeVideo.and_then(|video| output.connectionWithMediaType(video))
