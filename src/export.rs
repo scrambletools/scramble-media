@@ -481,6 +481,7 @@ pub(crate) struct Picture {
 }
 
 /// Where an encoder's colors come from.
+#[derive(Clone, Copy)]
 pub(crate) enum Colors<'a> {
     /// A file's stream's.
     Stream(&'a ffmpeg::format::stream::Stream<'a>),
@@ -502,6 +503,30 @@ pub(crate) struct VideoEncoder {
 /// Opens `candidate` for `picture`, as an encoder of `format`, with
 /// `colors`. None when it is not there or will not open.
 pub(crate) fn open_video(
+    candidate: Encoder,
+    format: Format,
+    picture: &Picture,
+    colors: Colors<'_>,
+    global_header: bool,
+) -> Option<VideoEncoder> {
+    if global_header && candidate.name.ends_with("_mediacodec") {
+        // For the header, FFmpeg has Android's encoder take a picture and
+        // end, then flushes it to start again; some say again that they
+        // ended, and take no more. So one is opened for its header alone,
+        // and another for the pictures.
+        let header = ffi::encoder_extradata(
+            &open_encoder(candidate, format, picture, colors, true)?.encoder,
+        );
+        let mut opened = open_encoder(candidate, format, picture, colors, false)?;
+        if let Some(header) = header {
+            ffi::set_encoder_extradata(&mut opened.encoder, &header);
+        }
+        return Some(opened);
+    }
+    open_encoder(candidate, format, picture, colors, global_header)
+}
+
+fn open_encoder(
     candidate: Encoder,
     format: Format,
     picture: &Picture,
@@ -1025,7 +1050,17 @@ impl Output {
             .context
             .stream(index)
             .map_or(time_base, |stream| stream.time_base());
-        while encoder.receive_packet(&mut self.packet).is_ok() {
+        loop {
+            match encoder.receive_packet(&mut self.packet) {
+                Ok(()) => {}
+                Err(
+                    ffmpeg::Error::Eof
+                    | ffmpeg::Error::Other {
+                        errno: ffmpeg::error::EAGAIN,
+                    },
+                ) => break,
+                Err(error) => return Err(failed(error)),
+            }
             if self.packet.duration() <= 0 {
                 self.packet.set_duration(duration);
             }
