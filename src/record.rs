@@ -239,7 +239,6 @@ impl Microphone {
         let input = std::thread::Builder::new()
             .name("plaa-microphone".into())
             .spawn(move || {
-                // Held until the stream is gone.
                 #[cfg(target_os = "ios")]
                 let _listening = match crate::listening_ios::Listening::start() {
                     Ok(listening) => listening,

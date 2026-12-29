@@ -213,7 +213,6 @@ impl Frames {
         }
     }
 
-    /// Whether every picture is taken, for a recording.
     #[cfg(target_os = "android")]
     pub fn recording(&self) -> bool {
         self.waiting().queue.is_some()
@@ -284,7 +283,6 @@ pub struct Capture {
     #[cfg(target_os = "macos")]
     capture: Option<screen_capture_kit::Capture>,
     camera: Option<camera_capture::Capture>,
-    /// A Mac's, iPhone's or iPad's camera, through AVFoundation.
     #[cfg(target_vendor = "apple")]
     mac_camera: Option<camera_avf::Capture>,
 }

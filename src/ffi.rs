@@ -592,11 +592,9 @@ pub fn picture_kind(stream: &ffmpeg::format::stream::Stream) -> PictureKind {
     }
 }
 
-/// Whether a stream's pictures of `kind` have 8 bits a color.
 #[cfg(target_os = "android")]
 pub fn eight_bits(kind: PictureKind) -> bool {
-    // SAFETY: FFmpeg gives null for a format it does not know, and a
-    // static description otherwise; the format came from FFmpeg.
+    // SAFETY: FFmpeg gives null for a format it does not know, and a static description otherwise.
     unsafe {
         let format = std::mem::transmute::<i32, ffi::AVPixelFormat>(kind.1);
         let descriptor = ffi::av_pix_fmt_desc_get(format);
@@ -772,11 +770,8 @@ pub fn is_hdr(stream: &ffmpeg::format::stream::Stream) -> bool {
     }
 }
 
-/// An open encoder's header, for files that keep it apart from the
-/// packets.
 pub fn encoder_extradata(encoder: &ffmpeg::encoder::video::Encoder) -> Option<Vec<u8>> {
-    // SAFETY: the encoder's context is valid while borrowed, and its extra
-    // data is `extradata_size` bytes when not null.
+    // SAFETY: valid while borrowed, and `extradata_size` bytes long when not null.
     unsafe {
         let context = encoder.as_ptr();
         if (*context).extradata.is_null() {
@@ -787,14 +782,11 @@ pub fn encoder_extradata(encoder: &ffmpeg::encoder::video::Encoder) -> Option<Ve
     }
 }
 
-/// Gives an open encoder that has none the header of another just like it.
 pub fn set_encoder_extradata(encoder: &mut ffmpeg::encoder::video::Encoder, header: &[u8]) {
     let Ok(size) = i32::try_from(header.len()) else {
         return;
     };
-    // SAFETY: the encoder's context is valid while borrowed. It frees its
-    // extra data as it closes, which FFmpeg allocates here with the padding
-    // its readers expect.
+    // SAFETY: valid while borrowed; the encoder frees its extra data, allocated here with FFmpeg's padding.
     unsafe {
         let context = encoder.as_mut_ptr();
         if !(*context).extradata.is_null() {

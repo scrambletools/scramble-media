@@ -1,6 +1,3 @@
-//! An Android phone's cameras: what there is, and which way up each
-//! gives its pictures. FFmpeg's `android_camera` input takes the pictures,
-//! as the sensor sits in the phone, which is most often on its side.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_int, c_void};
@@ -11,7 +8,7 @@ use ffmpeg_next as ffmpeg;
 
 use crate::capture::Camera;
 
-/// `ACAMERA_LENS_FACING` and `ACAMERA_SENSOR_ORIENTATION`.
+// `ACAMERA_LENS_FACING` and `ACAMERA_SENSOR_ORIENTATION`.
 const LENS_FACING: u32 = 0x0008_0005;
 const SENSOR_ORIENTATION: u32 = 0x000e_000e;
 const FACING_FRONT: u8 = 0;
@@ -23,7 +20,6 @@ struct IdList {
     ids: *const *const c_char,
 }
 
-/// `ACameraMetadata_const_entry`, whose data is of the type its tag has.
 #[repr(C)]
 struct Entry {
     tag: u32,
@@ -48,20 +44,16 @@ unsafe extern "C" {
     fn ACameraMetadata_free(metadata: *mut c_void);
 }
 
-/// Which way a camera looks, and how far clockwise its pictures turn to
-/// be upright, in degrees, while the phone is held as it is made to be.
 #[derive(Clone, Copy)]
 struct Placed {
     facing: Option<u8>,
     orientation: i32,
 }
 
-/// Every camera in the order Android lists them, by which FFmpeg's input
-/// numbers them.
+/// In Android's order, by which FFmpeg's input numbers them.
 fn placed() -> Vec<Placed> {
     let mut cameras = Vec::new();
-    // SAFETY: Android's camera calls as its headers have them: each thing
-    // made is checked and let go of, and read only until then.
+    // SAFETY: each thing made is checked, and read only until it is freed.
     unsafe {
         let manager = ACameraManager_create();
         if manager.is_null() {
@@ -102,9 +94,6 @@ fn placed() -> Vec<Placed> {
     cameras
 }
 
-/// The first camera on the back and the first on the front, then any that
-/// is neither, as one plugged in. A phone's further ones are lenses of
-/// these, which Android switches between by itself.
 pub(crate) fn cameras() -> Vec<Camera> {
     let placed = placed();
     let first = |facing| {
@@ -134,16 +123,12 @@ pub(crate) fn cameras() -> Vec<Camera> {
     cameras
 }
 
-/// How far the display is turned from how the phone is made to be held,
-/// in quarters, as the app last said.
 static DISPLAY: AtomicU8 = AtomicU8::new(0);
 
-/// Says how far the display is turned: `Display.getRotation()`.
 pub fn set_display_rotation(quarters: u8) {
     DISPLAY.store(quarters % 4, Ordering::Relaxed);
 }
 
-/// Turns a camera's pictures upright.
 pub(crate) struct Upright {
     placed: Placed,
     turns: u8,
@@ -151,7 +136,6 @@ pub(crate) struct Upright {
 }
 
 impl Upright {
-    /// For the camera FFmpeg's input knows as `id`.
     pub fn new(id: &str) -> Self {
         let placed = id
             .parse()
@@ -170,21 +154,17 @@ impl Upright {
         upright
     }
 
-    /// Takes how the phone is held now, as while nothing records: a
-    /// recording keeps the way it began.
     pub fn follow(&mut self) {
         let sensor = self.placed.orientation.rem_euclid(360) / 90;
         let display = i32::from(DISPLAY.load(Ordering::Relaxed));
         let turns = match self.placed.facing {
             Some(FACING_FRONT) => sensor + display,
             Some(FACING_BACK) => sensor - display,
-            // One plugged in does not turn with the phone.
             _ => 0,
         };
         self.turns = turns.rem_euclid(4) as u8;
     }
 
-    /// `frame` turned upright; as it is where that fails.
     pub fn turn(&mut self, frame: ffmpeg::frame::Video) -> ffmpeg::frame::Video {
         let turn = match self.turns {
             1 => "transpose=clock",

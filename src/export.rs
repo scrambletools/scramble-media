@@ -411,11 +411,7 @@ fn gif_parts() -> bool {
         && ffmpeg::filter::find("paletteuse").is_some()
 }
 
-/// The encoder an export to `format` of `size` pictures would use, on a
-/// graphics card only when `hardware` allows, or on a Mac or phone when nothing
-/// else encodes the format: the first that opens, as
-/// cards have sizes they cannot encode, in ten bits for `hdr` pictures.
-/// Asking again gives the answer found the first time.
+/// The first encoder that opens for pictures of this `size`; asking again gives the same answer.
 pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> Option<Encoder> {
     /// The encoder found for each format, size and depth, with or
     /// without graphics cards.
@@ -448,8 +444,6 @@ pub fn encoder(format: Format, size: (u32, u32), hdr: bool, hardware: bool) -> O
     let chosen = if hardware {
         cards.into_iter().chain(processor).find(opens)
     } else {
-        // An FFmpeg without x264 and x265 leaves a Mac or a phone only its
-        // own encoders, which are better than none.
         processor
             .into_iter()
             .chain(
@@ -510,10 +504,7 @@ pub(crate) fn open_video(
     global_header: bool,
 ) -> Option<VideoEncoder> {
     if global_header && candidate.name.ends_with("_mediacodec") {
-        // For the header, FFmpeg has Android's encoder take a picture and
-        // end, then flushes it to start again; some say again that they
-        // ended, and take no more. So one is opened for its header alone,
-        // and another for the pictures.
+        // Some Android encoders take no more pictures once FFmpeg has made their header, so another takes those.
         let header = ffi::encoder_extradata(
             &open_encoder(candidate, format, picture, colors, true)?.encoder,
         );
@@ -595,7 +586,7 @@ fn open_encoder(
         None
     };
     if candidate.name.ends_with("_mediacodec") {
-        // Android counts key pictures in whole seconds: every other one.
+        // Android counts key pictures in whole seconds.
         let rate = f64::from(picture.rate).max(1.0);
         encoder.set_gop((rate * 2.0).ceil() as u32);
     }
