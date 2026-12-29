@@ -21,13 +21,27 @@ use crate::record::{self, RecordEvent, SoundTap};
 
 /// Pictures waiting for the encoder; more than this, and the newest are
 /// dropped until it catches up.
-#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+#[cfg(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios",
+    test
+))]
 const MOST_WAITING: usize = 8;
 /// How long the capture may take to say its size.
 const FIRST_PICTURE: Duration = Duration::from_secs(5);
 /// How often a picture is kept while not recording: a still screen sends
 /// none, so the last one kept starts a recording.
-#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+#[cfg(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios",
+    test
+))]
 const KEEP_EVERY: Duration = Duration::from_millis(250);
 /// The frame rate encoders are told, for their rate control, when every
 /// picture the screen sends is kept; pictures come as the screen changes.
@@ -127,7 +141,14 @@ pub struct VideoEncoding {
 }
 
 impl Frames {
-    #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        test
+    ))]
     fn new() -> Self {
         Self {
             waiting: Mutex::new(Waiting::default()),
@@ -141,7 +162,14 @@ impl Frames {
     }
 
     /// Whether a picture that came at `at` is wanted.
-    #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        test
+    ))]
     pub fn wanted(&self, at: Instant) -> bool {
         let waiting = self.waiting();
         if waiting.queue.is_some() {
@@ -154,7 +182,14 @@ impl Frames {
     }
 
     /// Hands over a picture taken at `at`, unless too many wait.
-    #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        test
+    ))]
     pub fn push(&self, at: Instant, frame: ffmpeg::frame::Video) {
         let mut waiting = self.waiting();
         if waiting.queue.is_some()
