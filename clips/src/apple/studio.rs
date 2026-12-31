@@ -389,7 +389,7 @@ impl Recording {
                 writing.hear(sample, time);
             }
         };
-        self.capture = Some(Capture::start(None, true, Box::new(take))?);
+        self.capture = Some(Capture::start(None, true, |_| Box::new(take))?);
         Ok(())
     }
 
@@ -429,7 +429,7 @@ impl Recording {
             recording.preview.clone(),
             file.to_path_buf(),
         );
-        let take = move |taken: Taken, time: CMTime| {
+        let take = move |hears: bool, taken: Taken, time: CMTime| {
             let mut writing = lock(&writing);
             let buffer = match taken {
                 Taken::Sound(sample) => {
@@ -447,7 +447,7 @@ impl Recording {
                     CVPixelBufferGetWidth(buffer) as u32,
                     CVPixelBufferGetHeight(buffer) as u32,
                 );
-                let made = Writing::new(&file, Some(size), true, settings.longest);
+                let made = Writing::new(&file, Some(size), hears, settings.longest);
                 let _ = started.try_send(made.is_ok());
                 *writing = made.ok();
             }
@@ -464,7 +464,7 @@ impl Recording {
         recording.capture = Some(Capture::start(
             Some((front, settings.side)),
             true,
-            Box::new(take),
+            |hears| Box::new(move |taken, time| take(hears, taken, time)),
         )?);
         if starts.recv_timeout(START_WAIT) == Ok(true) {
             Ok(recording)
@@ -659,6 +659,42 @@ pub fn join(clips: &[&Path], into: &Path) -> Result<()> {
                 export.error().as_deref(),
                 "the clips could not be written",
             ))
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_track_holds_pictures_back() {
+        let picture = Picture {
+            width: 640,
+            height: 480,
+            pixels: vec![120; 640 * 480 * 4],
+        };
+        for sound in [false, true] {
+            let file = std::env::temp_dir().join(format!("silent-{sound}.mp4"));
+            let mut writing = Writing::new(&file, Some((640, 480)), sound, None).unwrap();
+            let mut refused = Vec::new();
+            for number in 0..240 {
+                let ready = writing
+                    .pictures
+                    .as_ref()
+                    .is_some_and(|(input, _)| unsafe { input.isReadyForMoreMediaData() });
+                if !ready {
+                    refused.push(number);
+                }
+                writing.draw(&picture).unwrap();
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            let done = writing.finish(now());
+            println!(
+                "sound {sound}: refused {} {refused:?}, {done:?}, {:?}",
+                refused.len(),
+                details(&file.to_string_lossy())
+            );
         }
     }
 }

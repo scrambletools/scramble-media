@@ -1,8 +1,12 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
+use std::time::Duration;
 
+use jni::objects::{GlobalRef, JValue};
 use ndk::native_window::NativeWindow;
+use ndk::surface_texture::SurfaceTexture;
 
+use super::java;
 use crate::Picture;
 
 type Pointer = *mut c_void;
@@ -75,6 +79,10 @@ unsafe extern "C" {
         part: u32,
         pixels: *const c_void,
     );
+    fn glGenFramebuffers(count: i32, names: *mut u32);
+    fn glBindFramebuffer(kind: u32, name: u32);
+    fn glFramebufferTexture2D(kind: u32, part: u32, texture: u32, name: u32, level: i32);
+    fn glCheckFramebufferStatus(kind: u32) -> u32;
     fn glViewport(x: i32, y: i32, width: i32, height: i32);
     fn glClear(what: u32);
     fn glDrawArrays(mode: u32, first: i32, count: i32);
@@ -119,6 +127,9 @@ const GL_CLAMP_TO_EDGE: i32 = 0x812f;
 const GL_FRAGMENT_SHADER: u32 = 0x8b30;
 const GL_VERTEX_SHADER: u32 = 0x8b31;
 const GL_LINK_STATUS: u32 = 0x8b82;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+const GL_FRAMEBUFFER: u32 = 0x8d40;
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8d65;
 
 const VERTEX: &CStr = c"
@@ -138,7 +149,7 @@ const PLAIN: &CStr = c"
         gl_FragColor = vec4(texture2D(picture, place).rgb, 1.0);
     }
 ";
-const FROM_DECODER: &CStr = c"
+const FROM_SCREEN: &CStr = c"
     #extension GL_OES_EGL_image_external : require
     precision mediump float;
     uniform samplerExternalOES picture;
@@ -149,6 +160,59 @@ const FROM_DECODER: &CStr = c"
 ";
 static CORNERS: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
+/// Where the camera or a decoder leaves its pictures for the graphics chip.
+pub struct Screen {
+    texture: SurfaceTexture,
+    pub java: GlobalRef,
+    last: Duration,
+}
+
+impl Screen {
+    /// Fills a texture of the current [`Drawing`].
+    pub fn new(name: u32, (width, height): (i32, i32)) -> Option<Self> {
+        java::with(|env, _| {
+            let made = env.new_object(
+                "android/graphics/SurfaceTexture",
+                "(I)V",
+                &[JValue::Int(name as i32)],
+            )?;
+            env.call_method(
+                &made,
+                "setDefaultBufferSize",
+                "(II)V",
+                &[JValue::Int(width), JValue::Int(height)],
+            )?;
+            // SAFETY: the object is a `SurfaceTexture`, and is kept as long as this.
+            let texture = unsafe {
+                SurfaceTexture::from_surface_texture(env.get_raw().cast(), made.as_raw().cast())
+            };
+            Ok(texture.zip(env.new_global_ref(made).ok()))
+        })?
+        .map(|(texture, java)| Self {
+            texture,
+            java,
+            last: Duration::ZERO,
+        })
+    }
+
+    pub fn window(&self) -> Option<NativeWindow> {
+        self.texture.acquire_native_window()
+    }
+
+    /// How the newest picture lies in the texture, when it's one that wasn't there before.
+    pub fn next(&mut self) -> Option<[f32; 16]> {
+        self.texture.update_tex_image().ok()?;
+        let time = self.texture.timestamp();
+        (std::mem::replace(&mut self.last, time) != time).then(|| self.texture.transform_matrix())
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        java::with(|env, _| env.call_method(&self.java, "release", "()V", &[]).map(drop));
+    }
+}
+
 /// Draws one picture over everything. It belongs to the thread that made it.
 pub struct Drawing {
     display: Pointer,
@@ -157,20 +221,22 @@ pub struct Drawing {
     size: (i32, i32),
     placing: i32,
     pub texture: u32,
+    /// Where pictures are drawn to be read back: the target itself, or a frame of their own.
+    frame: u32,
 }
 
 impl Drawing {
-    /// Onto an encoder's window.
-    pub fn onto(window: &NativeWindow, size: (i32, i32)) -> Option<Self> {
-        Self::new(Some(window), size)
+    /// Onto an encoder's window. With `read` it draws what a [`Screen`] shows, which can be read back up to this side.
+    pub fn onto(window: &NativeWindow, size: (i32, i32), read: Option<i32>) -> Option<Self> {
+        Self::new(Some(window), size, read)
     }
 
-    /// Of a decoder's pictures, to be read back.
+    /// Of what a [`Screen`] shows, to be read back.
     pub fn aside(size: (i32, i32)) -> Option<Self> {
-        Self::new(None, size)
+        Self::new(None, size, None)
     }
 
-    fn new(window: Option<&NativeWindow>, size: (i32, i32)) -> Option<Self> {
+    fn new(window: Option<&NativeWindow>, size: (i32, i32), read: Option<i32>) -> Option<Self> {
         let mut wanted = vec![
             EGL_RED_SIZE,
             8,
@@ -224,18 +290,43 @@ impl Drawing {
                 size,
                 placing: 0,
                 texture: 0,
+                frame: 0,
             };
             if eglMakeCurrent(display, target, target, context) == 0 {
                 return None;
             }
-            drawing.prepare(window.is_none())?;
+            drawing.prepare(window.is_none() || read.is_some())?;
+            if let Some(side) = read {
+                drawing.make_frame(side)?;
+            }
             Some(drawing)
         }
     }
 
-    unsafe fn prepare(&mut self, from_decoder: bool) -> Option<()> {
-        let (kind, fragment) = if from_decoder {
-            (GL_TEXTURE_EXTERNAL_OES, FROM_DECODER)
+    unsafe fn make_frame(&mut self, side: i32) -> Option<()> {
+        let mut texture = 0;
+        // SAFETY: the context is this thread's.
+        unsafe {
+            glGenTextures(1, &mut texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            put_pixels((side, side), std::ptr::null());
+            glGenFramebuffers(1, &mut self.frame);
+            glBindFramebuffer(GL_FRAMEBUFFER, self.frame);
+            glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                texture,
+                0,
+            );
+            (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE).then_some(())
+        }
+    }
+
+    unsafe fn prepare(&mut self, from_screen: bool) -> Option<()> {
+        let (kind, fragment) = if from_screen {
+            (GL_TEXTURE_EXTERNAL_OES, FROM_SCREEN)
         } else {
             (GL_TEXTURE_2D, PLAIN)
         };
@@ -269,45 +360,45 @@ impl Drawing {
             ] {
                 glTexParameteri(kind, name, value);
             }
-            glViewport(0, 0, self.size.0, self.size.1);
         }
         Some(())
     }
 
-    /// Gives the encoder a picture for a time in nanoseconds. One of another shape gets black bars.
-    pub fn show(&self, picture: &Picture, mirrored: bool, time: i64) -> bool {
-        let (width, height) = (picture.width as i32, picture.height as i32);
-        let share = (self.size.0 as f32 / width as f32).min(self.size.1 as f32 / height as f32);
-        let across = ((width as f32 * share).round() as i32).min(self.size.0);
-        let down = ((height as f32 * share).round() as i32).min(self.size.1);
-        // A picture's first row is its top one, and a texture's is its bottom one.
-        let (turn, from) = if mirrored { (-1.0, 1.0) } else { (1.0, 0.0) };
-        let placing = [
-            turn, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, from, 1.0, 0.0, 1.0,
-        ];
-        if picture.pixels.len() < (width as usize) * (height as usize) * 4 {
+    /// Gives the encoder a picture for a time in nanoseconds.
+    pub fn show_picture(&self, picture: &Picture, time: i64) -> bool {
+        let shape = (picture.width, picture.height);
+        if picture.pixels.len() < shape.0 as usize * shape.1 as usize * 4 {
             return false;
         }
+        // A picture's first row is its top one, and a texture's is its bottom one.
+        let placing = [
+            1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+        ];
         // SAFETY: the context is this thread's, and the picture has all the pixels its size asks for.
         unsafe {
+            put_pixels(
+                (shape.0 as i32, shape.1 as i32),
+                picture.pixels.as_ptr().cast(),
+            )
+        };
+        self.show(&placing, shape, time)
+    }
+
+    /// Gives the encoder what is in the texture for a time in nanoseconds. One of another shape gets black bars.
+    pub fn show(&self, placing: &[f32; 16], shape: (u32, u32), time: i64) -> bool {
+        let (width, height) = (shape.0 as f32, shape.1 as f32);
+        let share = (self.size.0 as f32 / width).min(self.size.1 as f32 / height);
+        let across = ((width * share).round() as i32).min(self.size.0);
+        let down = ((height * share).round() as i32).min(self.size.1);
+        // SAFETY: the context is this thread's.
+        unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glClear(GL_COLOR_BUFFER_BIT);
             glViewport(
                 (self.size.0 - across) / 2,
                 (self.size.1 - down) / 2,
                 across,
                 down,
-            );
-            let pixels = picture.pixels.as_ptr().cast();
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as i32,
-                width,
-                height,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels,
             );
             glUniformMatrix4fv(self.placing, 1, 0, placing.as_ptr());
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -316,9 +407,8 @@ impl Drawing {
         }
     }
 
-    /// What the decoder left in the texture, placed as it says.
-    pub fn read(&self, placing: &[f32; 16]) -> Picture {
-        let (width, height) = self.size;
+    /// What is in the texture, placed as asked, in this size.
+    pub fn read(&self, placing: &[f32; 16], (width, height): (u32, u32)) -> Picture {
         let mut pixels = vec![0; width as usize * height as usize * 4];
         // Pixels are read from the bottom row up, so it is drawn upside down.
         let mut placing = *placing;
@@ -328,23 +418,43 @@ impl Drawing {
         }
         // SAFETY: the context is this thread's, and there is room for every pixel.
         unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, self.frame);
+            glViewport(0, 0, width as i32, height as i32);
             glUniformMatrix4fv(self.placing, 1, 0, placing.as_ptr());
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glReadPixels(
                 0,
                 0,
-                width,
-                height,
+                width as i32,
+                height as i32,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
                 pixels.as_mut_ptr().cast(),
             );
         }
         Picture {
-            width: width as u32,
-            height: height as u32,
+            width,
+            height,
             pixels,
         }
+    }
+}
+
+/// Fills the texture that is bound, or only makes room for its pixels.
+unsafe fn put_pixels((width, height): (i32, i32), pixels: *const c_void) {
+    // SAFETY: whoever calls this has as many pixels as the size asks for, and a context.
+    unsafe {
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as i32,
+            width,
+            height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixels,
+        );
     }
 }
 

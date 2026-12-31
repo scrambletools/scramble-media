@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
+use ndk::native_window::NativeWindow;
 
 use super::java;
 use crate::frames::{Frames, shrunk};
@@ -99,16 +100,56 @@ const FACING_FRONT: u8 = 0;
 const FACING_BACK: u8 = 1;
 const PERMISSION_DENIED: c_int = -10013;
 const FOR_RECORDING: c_int = 3;
+const FOR_THE_CHIP: i32 = 0x22;
 const YUV_420_888: i32 = 0x23;
 /// A camera that gives nothing for so long is opened again.
 const STALL: Duration = Duration::from_secs(3);
 
-struct Placed {
+pub struct Placed {
     id: CString,
     facing: Option<u8>,
     /// The quarters by which the sensor stands turned in the device.
     turned: u8,
-    sizes: Vec<(i32, i32)>,
+    /// The sizes that can be read, and those the graphics chip takes.
+    sizes: [Vec<(i32, i32)>; 2],
+}
+
+impl Placed {
+    /// The camera on that side, or whichever there is.
+    pub fn find(front: bool) -> Result<Self> {
+        if !java::allowed("CAMERA") {
+            return Err(Error::Denied);
+        }
+        let manager = Manager::new().ok_or(Error::Unavailable)?;
+        manager.camera(front).ok_or(Error::Unavailable)
+    }
+
+    pub fn is_front(&self) -> bool {
+        self.facing == Some(FACING_FRONT)
+    }
+
+    /// The size nearest to a side in the shape of videos.
+    pub fn video_size(&self, side: u32) -> Option<(i32, i32)> {
+        nearest(&self.sizes[1], side, VIDEO)
+    }
+
+    /// The quarters by which the screen is turned, where that matters to the camera.
+    pub fn screen(&self) -> u8 {
+        match self.facing {
+            Some(FACING_FRONT | FACING_BACK) => java::screen_turned(),
+            _ => 0,
+        }
+    }
+
+    /// The quarters by which its pictures are turned clockwise to stand upright.
+    pub fn quarters(&self, screen: u8) -> u8 {
+        let quarters = match self.facing {
+            Some(FACING_FRONT) => self.turned + screen,
+            Some(FACING_BACK) => self.turned + 4 - screen,
+            _ => 0,
+        };
+        quarters % 4
+    }
 }
 
 struct Manager(Pointer);
@@ -145,15 +186,17 @@ impl Manager {
                         && entry.count > 0;
                     found.then_some(entry)
                 };
-                let sizes = entry(STREAM_CONFIGURATIONS).map_or(Vec::new(), |entry| {
+                let sizes = [YUV_420_888, FOR_THE_CHIP].map(|kind| {
+                    let Some(entry) = entry(STREAM_CONFIGURATIONS) else {
+                        return Vec::new();
+                    };
                     let values =
                         std::slice::from_raw_parts(entry.data.cast::<i32>(), entry.count as usize);
-                    let for_pictures = |of: &&[i32; 4]| of[0] == YUV_420_888 && of[3] == 0;
                     values
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .filter(for_pictures)
+                        .filter(|of| of[0] == kind && of[3] == 0)
                         .map(|of| (of[1], of[2]))
                         .collect()
                 });
@@ -171,7 +214,6 @@ impl Manager {
         cameras
     }
 
-    /// The camera on that side, or whichever there is.
     fn camera(&self, front: bool) -> Option<Placed> {
         let facing = Some(if front { FACING_FRONT } else { FACING_BACK });
         let mut cameras = self.cameras();
@@ -190,30 +232,34 @@ impl Drop for Manager {
     }
 }
 
-fn is_usual((width, height): (i32, i32)) -> bool {
-    width * 3 == height * 4
+/// The shape of most sensors.
+const PHOTO: (i32, i32) = (4, 3);
+const VIDEO: (i32, i32) = (16, 9);
+
+fn is_shaped((width, height): (i32, i32), shape: (i32, i32)) -> bool {
+    width * shape.1 == height * shape.0
 }
 
 pub fn largest(front: bool) -> Option<(u32, u32)> {
-    let sizes = Manager::new()?.camera(front)?.sizes;
+    let [sizes, _] = Manager::new()?.camera(front)?.sizes;
     let area = |&(width, height): &(i32, i32)| width * height;
     let usual = sizes
         .iter()
         .copied()
-        .filter(|&size| is_usual(size))
+        .filter(|&size| is_shaped(size, PHOTO))
         .max_by_key(area);
     let (width, height) = usual.or_else(|| sizes.into_iter().max_by_key(area))?;
     Some((width as u32, height as u32))
 }
 
-fn nearest(sizes: &[(i32, i32)], side: u32) -> Option<(i32, i32)> {
+fn nearest(sizes: &[(i32, i32)], side: u32, shape: (i32, i32)) -> Option<(i32, i32)> {
     let side = side as i32;
     sizes.iter().copied().min_by_key(|&(width, height)| {
         let longer = width.max(height);
         (
             longer > side,
             longer < side * 3 / 4,
-            !is_usual((width, height)),
+            !is_shaped((width, height), shape),
             longer.abs_diff(side),
         )
     })
@@ -230,9 +276,8 @@ extern "C" fn device_failed(is_gone: *const AtomicBool, device: Pointer, _error:
 
 extern "C" fn unheard(_context: *const c_void, _session: Pointer) {}
 
-/// A camera filling a reader with pictures.
+/// A camera filling a window with pictures.
 struct Running {
-    reader: ImageReader,
     session: Pointer,
     request: Pointer,
     target: Pointer,
@@ -244,14 +289,9 @@ struct Running {
 }
 
 impl Running {
-    fn start(manager: Manager, camera: &Placed, side: u32) -> Result<Self> {
-        let (width, height) = nearest(&camera.sizes, side).ok_or(Error::Unavailable)?;
-        let reader = ImageReader::new(width, height, ImageFormat::YUV_420_888, 3)
-            .map_err(|_| Error::Unavailable)?;
-        let window = reader.window().map_err(|_| Error::Unavailable)?;
+    fn start(camera: &Placed, window: &NativeWindow) -> Result<Self> {
         let window = window.ptr().as_ptr().cast();
         let mut running = Self {
-            reader,
             session: null_mut(),
             request: null_mut(),
             target: null_mut(),
@@ -259,7 +299,7 @@ impl Running {
             outputs: null_mut(),
             device: null_mut(),
             is_gone: Box::default(),
-            _manager: manager,
+            _manager: Manager::new().ok_or(Error::Unavailable)?,
         };
         let device = DeviceEvents {
             context: &*running.is_gone,
@@ -361,19 +401,58 @@ fn picture(image: &Image, quarters: u8, mirrored: bool) -> Option<Picture> {
     yuv.upright(quarters, mirrored)
 }
 
+/// A camera that is opened again when it stalls.
+pub struct Feed {
+    running: Option<Running>,
+    window: NativeWindow,
+    pub camera: Placed,
+    /// The quarters by which the screen is turned.
+    pub screen: u8,
+    looked: Instant,
+    last: Instant,
+}
+
+impl Feed {
+    pub fn open(camera: Placed, window: NativeWindow) -> Result<Self> {
+        Ok(Self {
+            running: Some(Running::start(&camera, &window)?),
+            window,
+            screen: camera.screen(),
+            camera,
+            looked: Instant::now(),
+            last: Instant::now(),
+        })
+    }
+
+    /// False once another app or the system has taken the camera. `came` says whether there was a picture just now.
+    pub fn goes_on(&mut self, came: bool) -> bool {
+        if came {
+            self.last = Instant::now();
+        } else if self.last.elapsed() > STALL {
+            self.running = None;
+            self.running = Running::start(&self.camera, &self.window).ok();
+            self.last = Instant::now();
+        }
+        if self.looked.elapsed() > Duration::from_millis(500) {
+            (self.screen, self.looked) = (self.camera.screen(), Instant::now());
+        }
+        self.running
+            .as_ref()
+            .is_some_and(|running| !running.is_gone.load(Ordering::Relaxed))
+    }
+}
+
 /// The front camera's pictures show what a mirror would.
 pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>) {
-    if !java::allowed("CAMERA") {
-        let _ = started.send(Err(Error::Denied));
-        return;
-    }
     let open = || {
-        let manager = Manager::new().ok_or(Error::Unavailable)?;
-        let camera = manager.camera(front).ok_or(Error::Unavailable)?;
-        let running = Running::start(manager, &camera, side)?;
-        Ok((camera, running))
+        let camera = Placed::find(front)?;
+        let size = nearest(&camera.sizes[0], side, PHOTO).ok_or(Error::Unavailable)?;
+        let reader = ImageReader::new(size.0, size.1, ImageFormat::YUV_420_888, 3)
+            .map_err(|_| Error::Unavailable)?;
+        let window = reader.window().map_err(|_| Error::Unavailable)?;
+        Ok((Feed::open(camera, window)?, reader))
     };
-    let (camera, mut running) = match open() {
+    let (mut feed, reader) = match open() {
         Ok(open) => open,
         Err(problem) => {
             let _ = started.send(Err(problem));
@@ -382,33 +461,17 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
     };
     let _ = started.send(Ok(()));
 
-    let quarters = || match camera.facing {
-        Some(FACING_FRONT) => camera.turned + java::screen_turned(),
-        Some(FACING_BACK) => camera.turned + 4 - java::screen_turned(),
-        _ => 0,
-    };
-    let (mut turned, mut looked) = (quarters(), Instant::now());
-    let mut last = Instant::now();
-    while !frames.has_ended() && !running.is_gone.load(Ordering::Relaxed) {
-        if looked.elapsed() > Duration::from_millis(500) {
-            (turned, looked) = (quarters(), Instant::now());
-        }
-        match running.reader.acquire_latest_image() {
-            Ok(AcquireResult::Image(image)) => {
-                last = Instant::now();
-                let mirrored = camera.facing == Some(FACING_FRONT);
-                if let Some(picture) = picture(&image, turned % 4, mirrored) {
-                    frames.give(shrunk(picture, side));
-                }
-            }
-            _ if last.elapsed() > STALL => {
-                drop(running);
-                let Ok((_, again)) = open() else {
-                    break;
-                };
-                (running, last) = (again, Instant::now());
-            }
-            _ => std::thread::sleep(Duration::from_millis(4)),
+    let mut came = false;
+    while !frames.has_ended() && feed.goes_on(came) {
+        let image = reader.acquire_latest_image();
+        came = matches!(image, Ok(AcquireResult::Image(_)));
+        let Ok(AcquireResult::Image(image)) = image else {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        };
+        let quarters = feed.camera.quarters(feed.screen);
+        if let Some(picture) = picture(&image, quarters, feed.camera.is_front()) {
+            frames.give(shrunk(picture, side));
         }
     }
     frames.end();

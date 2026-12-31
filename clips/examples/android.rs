@@ -72,6 +72,30 @@ fn film(front: bool, file: &Path) {
     );
 }
 
+/// `clips/android/test.sh` does what is asked for here.
+fn film_while(asked: &str, file: &Path) -> (f32, f32) {
+    let mut studio = Studio::default();
+    studio.film(false, file).unwrap();
+    let pictures = studio.pictures().unwrap();
+    let began = Instant::now();
+    let film = |seconds| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            pictures.next();
+        }
+    };
+    film(3);
+    say(&format!("PLEASE {asked}"));
+    film(6);
+    assert!(studio.is_recording());
+    studio.finish().unwrap();
+    assert!(!studio.is_recording());
+    let details = clip_details(&file.to_string_lossy()).unwrap();
+    let filmed = began.elapsed().as_secs_f32();
+    say(&format!("{asked}: {details:?} in {filmed} seconds"));
+    (details.seconds, filmed)
+}
+
 fn run(folder: &Path) {
     let film_of = |front, name: &str| {
         let file = folder.join(name);
@@ -91,6 +115,27 @@ fn run(folder: &Path) {
     });
     check("film the back camera", film_of(false, "back.mp4"));
     check("film the front camera", film_of(true, "front.mp4"));
+    check("a headset doesn't end a recording", || {
+        let (seconds, filmed) = film_while("plug a headset in", &folder.join("headset.mp4"));
+        assert!(filmed - seconds < 2.0);
+    });
+    check("a headset doesn't end a sound", || {
+        let file = folder.join("unplugged.m4a");
+        let mut studio = Studio::default();
+        studio.listen(&file).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        say("PLEASE pull the headset out");
+        std::thread::sleep(Duration::from_secs(5));
+        studio.finish().unwrap();
+        let details = clip_details(&file.to_string_lossy()).unwrap();
+        assert!((6.0..8.0).contains(&details.seconds), "{details:?}");
+    });
+    check("a recording ends when the camera is taken away", || {
+        let (seconds, filmed) = film_while("take the camera away", &folder.join("taken.mp4"));
+        assert!(seconds > 2.0 && filmed - seconds > 3.0);
+        say("PLEASE give the camera back");
+        std::thread::sleep(Duration::from_secs(2));
+    });
     check("listen", || {
         let file = folder.join("sound.m4a");
         let mut studio = Studio::default();

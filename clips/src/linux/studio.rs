@@ -78,6 +78,12 @@ fn ended(command: &mut Child) -> Result<()> {
     Err(failed("the recording never finished"))
 }
 
+/// As with Ctrl+C in a terminal, the command then finishes its file.
+fn interrupt(command: u32) {
+    // SAFETY: the number stays the command's until someone has waited for it.
+    unsafe { libc::kill(command as i32, libc::SIGINT) };
+}
+
 fn kill(command: &mut Child) {
     let _ = command.kill();
     let _ = command.wait();
@@ -145,8 +151,7 @@ impl Sound {
     }
 
     fn finish(&mut self) -> Result<()> {
-        // As with Ctrl+C in a terminal, the command then finishes its file.
-        unsafe { libc::kill(self.command.id() as i32, libc::SIGINT) };
+        interrupt(self.command.id());
         ended(&mut self.command)
     }
 }
@@ -209,9 +214,11 @@ impl Pictures {
         })
     }
 
+    /// The sound ends with the camera.
     fn of_camera(
         camera: Camera,
         first: Picture,
+        sound: Option<u32>,
         file: PathBuf,
         preview: Arc<Frames>,
         longest: Option<Duration>,
@@ -222,7 +229,7 @@ impl Pictures {
         };
         pictures.feeding = Some(std::thread::spawn(move || {
             let mut frame = Some(first);
-            while !preview.has_ended() {
+            while !preview.has_ended() && (frame.is_some() || !camera.has_ended()) {
                 if let Some(frame) = frame {
                     if input.write_all(&frame.pixels).is_err() {
                         break;
@@ -230,6 +237,9 @@ impl Pictures {
                     preview.give(frame);
                 }
                 frame = camera.picture();
+            }
+            if let Some(sound) = sound.filter(|_| !preview.has_ended()) {
+                interrupt(sound);
             }
             preview.end();
         }));
@@ -284,6 +294,7 @@ impl Recording {
         recording.pictures = Some(Pictures::of_camera(
             camera,
             first,
+            recording.sound.as_ref().map(|sound| sound.command.id()),
             into,
             preview,
             settings.longest,
@@ -611,6 +622,38 @@ impl Drop for Playing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_ends_with_its_camera() {
+        let file = std::env::temp_dir().join(format!("scramble-camera-{}.mp4", std::process::id()));
+        let (seen, preview) = (Arc::new(Frames::default()), Arc::new(Frames::default()));
+        let picture = Picture {
+            width: 64,
+            height: 48,
+            pixels: vec![90; 64 * 48 * 4],
+        };
+        let mut sound = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut pictures = Pictures::of_camera(
+            Camera::of(seen.clone()),
+            picture.clone(),
+            Some(sound.id()),
+            file.clone(),
+            preview.clone(),
+            None,
+        )
+        .unwrap();
+        for _ in 0..10 {
+            seen.give(picture.clone());
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        assert!(!preview.has_ended());
+        seen.end();
+        assert!(!sound.wait().unwrap().success());
+        ended(&mut pictures.command).unwrap();
+        assert!(preview.has_ended() && details(&file.to_string_lossy()).unwrap().has_pictures);
+        pictures.finish().unwrap();
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn a_song_with_a_cover_has_no_pictures() {

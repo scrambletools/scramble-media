@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -10,11 +9,13 @@ use ndk::media::media_codec::{
 };
 use ndk::media::media_format::MediaFormat;
 
+use super::camera::{Feed, Placed};
 use super::film::{Film, SECOND, Sample};
-use super::gl::Drawing;
+use super::gl::{Drawing, Screen};
 use super::java;
 use super::sound::Stream;
-use crate::{Camera, Error, Frames, Picture, Result, Settings, bit_rate, failed};
+use crate::frames::turned;
+use crate::{Error, Frames, Picture, Result, Settings, bit_rate, failed, fitted};
 
 pub use super::film::join;
 pub use super::playing::Playing;
@@ -22,6 +23,9 @@ pub use super::playing::Playing;
 const H264: &str = "video/avc";
 const AAC: &str = "audio/mp4a-latm";
 const RATE: i32 = 48_000;
+const REOPEN_WAIT: Duration = Duration::from_millis(50);
+/// The camera may stall once before it gives its first picture.
+const START_WAIT: Duration = Duration::from_secs(8);
 const CONFIG: u32 = 2;
 const END: u32 = 4;
 const FINISH_WAIT: Duration = Duration::from_secs(10);
@@ -54,7 +58,7 @@ impl Clock {
 struct Shared {
     film: Arc<Mutex<Option<Film>>>,
     clock: Clock,
-    has_ended: Arc<AtomicBool>,
+    ended: Arc<OnceLock<i64>>,
 }
 
 impl Shared {
@@ -66,8 +70,13 @@ impl Shared {
         self.film().as_mut().map(run)
     }
 
+    /// Ends the recording unless it has ended, and says when it did.
+    fn end(&self) -> i64 {
+        *self.ended.get_or_init(|| self.clock.now())
+    }
+
     fn is_over(&self) -> bool {
-        self.has_ended.load(Ordering::Relaxed) || self.is_full()
+        self.ended.get().is_some() || self.is_full()
     }
 
     fn is_full(&self) -> bool {
@@ -125,57 +134,84 @@ fn encoder(kind: &str, format: &MediaFormat) -> Option<MediaCodec> {
     Some(codec)
 }
 
-struct Microphone {
-    stream: Stream,
-    codec: MediaCodec,
+/// How long so many samples are.
+fn length(samples: i64) -> i64 {
+    samples * SECOND / i64::from(RATE)
 }
 
-impl Microphone {
-    fn open() -> Option<Self> {
-        let stream = Stream::open(RATE)?;
+struct Microphone<'a> {
+    stream: Option<Stream>,
+    codec: MediaCodec,
+    shared: &'a Shared,
+    began: Option<i64>,
+    samples: i64,
+}
+
+impl<'a> Microphone<'a> {
+    fn open(shared: &'a Shared) -> Option<Self> {
         let mut format = MediaFormat::new();
         format.set_str("mime", AAC);
-        format.set_i32("sample-rate", stream.rate());
+        format.set_i32("sample-rate", RATE);
         format.set_i32("channel-count", 1);
         format.set_i32("bitrate", 96_000);
         format.set_i32("aac-profile", 2);
         let codec = encoder(AAC, &format)?;
         codec.start().ok()?;
-        stream.start()?;
-        Some(Self { stream, codec })
+        Some(Self {
+            stream: Some(Stream::open(RATE)?),
+            codec,
+            shared,
+            began: None,
+            samples: 0,
+        })
+    }
+
+    /// When the next sample would be heard.
+    fn time(&self) -> i64 {
+        self.began.unwrap_or(0) + length(self.samples)
     }
 
     /// Codes what is heard until the recording is over.
-    fn record(&self, shared: &Shared) -> Result<()> {
-        let rate = i64::from(self.stream.rate());
-        let mut heard = [0i16; 1024];
-        let (mut began, mut samples) = (None, 0);
-        while !shared.is_over() {
-            let read = self
-                .stream
-                .read(&mut heard)
-                .ok_or_else(|| failed("the microphone went away"))?;
-            if read == 0 {
+    fn record(mut self) -> Result<()> {
+        let mut heard = [0; 1024];
+        let mut was_lost = false;
+        while !self.shared.is_over() {
+            let read = self.stream.as_ref().map(|stream| stream.read(&mut heard));
+            let Some(Some(count)) = read else {
+                self.stream = None;
+                std::thread::sleep(REOPEN_WAIT);
+                self.stream = Stream::open(RATE);
+                was_lost = true;
+                continue;
+            };
+            if count == 0 {
                 continue;
             }
-            let began =
-                *began.get_or_insert_with(|| shared.clock.now() - read as i64 * SECOND / rate);
-            let mut rest = &heard[..read];
-            while !rest.is_empty() && !shared.is_over() {
-                let count = self
-                    .feed(rest, began + samples * SECOND / rate, 0)?
-                    .unwrap_or(0);
-                rest = &rest[count..];
-                samples += count as i64;
-                shared.pass_on(&self.codec, false, Duration::ZERO)?;
+            let time = self.shared.clock.now() - length(count as i64);
+            self.began.get_or_insert(time);
+            if std::mem::take(&mut was_lost) {
+                while !self.shared.is_over() && self.time() + length(1024) <= time {
+                    self.code(&[0; 1024])?;
+                }
             }
+            self.code(&heard[..count])?;
         }
-        self.stream.stop();
-        let (end, asked) = (began.unwrap_or(0) + samples * SECOND / rate, Instant::now());
+        self.stream = None;
+        let (end, asked) = (self.time(), Instant::now());
         while self.feed(&[], end, END)?.is_none() && asked.elapsed() < FINISH_WAIT {
-            shared.pass_on(&self.codec, false, Duration::ZERO)?;
+            self.shared.pass_on(&self.codec, false, Duration::ZERO)?;
         }
-        shared.pass_on_rest(&self.codec, false)
+        self.shared.pass_on_rest(&self.codec, false)
+    }
+
+    fn code(&mut self, mut samples: &[i16]) -> Result<()> {
+        while !samples.is_empty() && !self.shared.is_over() {
+            let count = self.feed(samples, self.time(), 0)?.unwrap_or(0);
+            samples = &samples[count..];
+            self.samples += count as i64;
+            self.shared.pass_on(&self.codec, false, Duration::ZERO)?;
+        }
+        Ok(())
     }
 
     /// Gives the encoder as many samples as it has room for, unless it has no buffer free.
@@ -201,11 +237,14 @@ impl Microphone {
 
 struct Given {
     picture: Picture,
-    mirrored: bool,
     time: i64,
 }
 
-fn picture_encoder((width, height): (i32, i32)) -> Option<(MediaCodec, Drawing)> {
+/// `preview` asks for a drawing of the camera's pictures, which can then be read up to this side.
+fn picture_encoder(
+    (width, height): (i32, i32),
+    preview: Option<i32>,
+) -> Option<(MediaCodec, Drawing)> {
     let mut format = MediaFormat::new();
     format.set_str("mime", H264);
     for (name, value) in [
@@ -226,8 +265,57 @@ fn picture_encoder((width, height): (i32, i32)) -> Option<(MediaCodec, Drawing)>
     let codec = encoder(H264, &format)?;
     let window = codec.create_input_surface().ok()?;
     codec.start().ok()?;
-    let drawing = Drawing::onto(&window, (width, height))?;
+    let drawing = Drawing::onto(&window, (width, height), preview)?;
     Some((codec, drawing))
+}
+
+/// Codes the camera's pictures straight from the graphics chip until the recording is over.
+fn film(
+    front: bool,
+    side: u32,
+    shared: &Shared,
+    preview: &Frames,
+    started: Sender<()>,
+) -> Result<()> {
+    let camera = Placed::find(front)?;
+    let (width, height) = camera.video_size(side).ok_or(Error::Unavailable)?;
+    let upright = |quarters: u8| match quarters % 2 {
+        0 => (width as u32, height as u32),
+        _ => (height as u32, width as u32),
+    };
+    let size = even(upright(camera.quarters(camera.screen())));
+    let (codec, drawing) = picture_encoder(size, Some(side as i32)).ok_or(Error::Unavailable)?;
+    let mut screen = Screen::new(drawing.texture, (width, height)).ok_or(Error::Unavailable)?;
+    let mut feed = Feed::open(camera, screen.window().ok_or(Error::Unavailable)?)?;
+    let (asked, mut started) = (Instant::now(), Some(started));
+    let mut came = false;
+    while feed.goes_on(came) && !shared.is_over() {
+        let next = screen.next();
+        came = next.is_some();
+        let Some(placing) = next else {
+            if started.is_some() && asked.elapsed() > START_WAIT {
+                return Err(Error::Unavailable);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        };
+        let time = shared.clock.now();
+        shared.with(|film| film.begin(time));
+        if let Some(started) = started.take() {
+            let _ = started.send(());
+        }
+        let shape = upright(feed.camera.quarters(feed.screen));
+        preview.give(drawing.read(&turned(&placing, feed.screen, false), fitted(shape, side)));
+        // The front camera's pictures are as in a mirror, which only the person filmed wants to see.
+        let placing = turned(&placing, feed.screen, feed.camera.is_front());
+        if !drawing.show(&placing, shape, time * 1000) {
+            return Err(failed("a picture could not be written"));
+        }
+        shared.pass_on(&codec, true, Duration::ZERO)?;
+    }
+    drop(feed);
+    codec.set_signal_end_of_input_stream().map_err(failed)?;
+    shared.pass_on_rest(&codec, true)
 }
 
 /// Codes the pictures given until nobody can give more.
@@ -237,22 +325,17 @@ fn draw(
     shared: &Shared,
     started: &Sender<bool>,
 ) -> Result<()> {
-    let Some((codec, drawing)) = picture_encoder(size) else {
+    let Some((codec, drawing)) = picture_encoder(size, None) else {
         let _ = started.send(false);
         return Err(Error::Unavailable);
     };
     let _ = started.send(true);
-    for Given {
-        picture,
-        mirrored,
-        time,
-    } in given
-    {
+    for Given { picture, time } in given {
         shared.with(|film| film.begin(time));
         if shared.is_full() {
             continue;
         }
-        if !drawing.show(&picture, mirrored, time * 1000) {
+        if !drawing.show_picture(&picture, time * 1000) {
             return Err(failed("a picture could not be written"));
         }
         shared.pass_on(&codec, true, Duration::ZERO)?;
@@ -267,7 +350,6 @@ pub struct Recording {
     preview: Arc<Frames>,
     size: (u32, u32),
     given: Option<SyncSender<Given>>,
-    filming: Option<JoinHandle<()>>,
     drawing: Option<JoinHandle<Result<()>>>,
     hearing: Option<JoinHandle<Result<()>>>,
 }
@@ -286,12 +368,11 @@ impl Recording {
             shared: Shared {
                 film: Arc::new(Mutex::new(Some(film))),
                 clock: Clock(Instant::now()),
-                has_ended: Arc::default(),
+                ended: Arc::default(),
             },
             preview: Arc::default(),
             size: (0, 0),
             given: None,
-            filming: None,
             drawing: None,
             hearing: None,
         })
@@ -308,38 +389,23 @@ impl Recording {
     }
 
     pub fn film(front: bool, file: &Path, settings: Settings) -> Result<Self> {
+        if !java::allowed("CAMERA") {
+            return Err(Error::Denied);
+        }
         let mut recording = Self::new(file, true, true, settings.longest)?;
-        let camera = Camera::default();
-        camera.start(front, settings.side)?;
         recording.hear_if_possible();
-        let first = (0..5)
-            .find_map(|_| camera.picture())
-            .ok_or(Error::Unavailable)?;
-        recording.draw((first.width, first.height))?;
-        let given = recording.given.take().ok_or(Error::Unavailable)?;
+        let (started, starts) = channel();
         let (shared, preview) = (recording.shared.clone(), recording.preview.clone());
-        recording.filming = Some(std::thread::spawn(move || {
-            let mut picture = Some(first);
-            while !preview.has_ended() && !shared.is_full() {
-                if let Some(picture) = picture {
-                    let time = shared.clock.now();
-                    // The front camera's pictures are as in a mirror, which only the person filmed wants to see.
-                    if given
-                        .send(Given {
-                            picture: picture.clone(),
-                            mirrored: front,
-                            time,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    preview.give(picture);
-                }
-                picture = camera.picture();
-            }
+        recording.drawing = Some(std::thread::spawn(move || {
+            let result = film(front, settings.side, &shared, &preview, started);
             preview.end();
+            shared.end();
+            result
         }));
+        if starts.recv().is_err() {
+            recording.join()?;
+            return Err(Error::Unavailable);
+        }
         Ok(recording)
     }
 
@@ -362,7 +428,11 @@ impl Recording {
         let (started, starts) = channel();
         let shared = self.shared.clone();
         self.drawing = Some(std::thread::spawn(move || {
-            draw(even(size), &waiting, &shared, &started)
+            let result = draw(even(size), &waiting, &shared, &started);
+            if result.is_err() {
+                shared.end();
+            }
+            result
         }));
         self.given = Some(given);
         if starts.recv() == Ok(true) {
@@ -376,9 +446,9 @@ impl Recording {
         let (started, starts) = channel();
         let shared = self.shared.clone();
         self.hearing = Some(std::thread::spawn(move || {
-            let microphone = Microphone::open();
+            let microphone = Microphone::open(&shared);
             let _ = started.send(microphone.is_some());
-            microphone.map_or(Ok(()), |microphone| microphone.record(&shared))
+            microphone.map_or(Ok(()), Microphone::record)
         }));
         starts.recv() == Ok(true)
     }
@@ -400,11 +470,7 @@ impl Recording {
         }
         let time = self.shared.clock.now();
         given
-            .send(Given {
-                picture,
-                mirrored: false,
-                time,
-            })
+            .send(Given { picture, time })
             .map_err(|_| failed("the picture could not be written"))
     }
 
@@ -412,40 +478,41 @@ impl Recording {
         self.preview.clone()
     }
 
-    /// Ends every thread. The film is the last one's to finish.
-    fn end(&mut self) -> Result<()> {
+    /// Ends every thread, and says the first problem any of them had.
+    fn join(&mut self) -> Result<()> {
         self.preview.end();
-        self.shared.has_ended.store(true, Ordering::Relaxed);
-        if let Some(filming) = self.filming.take() {
-            let _ = filming.join();
-        }
+        self.shared.end();
         self.given = None;
-        let threads = [self.drawing.take(), self.hearing.take()];
-        threads.into_iter().flatten().try_for_each(|thread| {
-            thread
-                .join()
-                .unwrap_or_else(|_| Err(failed("the recording did not end")))
-        })
+        let ended = [self.drawing.take(), self.hearing.take()].map(|thread| {
+            thread.map_or(Ok(()), |thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err(failed("the recording did not end")))
+            })
+        });
+        ended.into_iter().collect()
     }
 
     pub fn finish(mut self) -> Result<()> {
-        let time = self.shared.clock.now();
-        self.end()?;
+        let time = self.shared.end();
+        let ended = self.join();
         let film = self.shared.film().take();
-        let result = film.map_or_else(
+        let written = film.map_or_else(
             || Err(failed("nothing was recorded")),
             |film| film.finish(time),
         );
-        if result.is_ok() {
-            self.file = PathBuf::new();
+        if written.is_err() {
+            return ended.and(written);
         }
-        result
+        // What was written before a problem is worth keeping.
+        self.file = PathBuf::new();
+        Ok(())
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let _ = self.end();
+        let _ = self.join();
         if !self.file.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.file);
         }

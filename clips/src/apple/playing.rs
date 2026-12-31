@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use dispatch2::{MainThreadBound, run_on_main};
-use objc2::AnyThread;
+use dispatch2::{DispatchQueue, MainThreadBound, run_on_main};
 use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_av_foundation::{
     AVPlayer, AVPlayerItem, AVPlayerItemDidPlayToEndTimeNotification,
     AVPlayerItemFailedToPlayToEndTimeNotification, AVPlayerItemStatus, AVPlayerItemVideoOutput,
@@ -57,8 +57,7 @@ impl Shared {
 }
 
 pub struct Playing {
-    player: MainThreadBound<Retained<AVPlayer>>,
-    watches: MainThreadBound<Vec<Watch>>,
+    player: Option<MainThreadBound<(Retained<AVPlayer>, [Watch; 2])>>,
     pictures: Arc<Frames>,
     is_over: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -76,7 +75,7 @@ impl Playing {
         be_heard();
         let is_over = Arc::new(AtomicBool::new(false));
         let ended = is_over.clone();
-        let (player, watches, shared) = run_on_main(move |main| {
+        let (player, shared) = run_on_main(move |main| {
             let held = held;
             let Held {
                 asset, pictures, ..
@@ -120,8 +119,7 @@ impl Playing {
                 let player = AVPlayer::playerWithPlayerItem(Some(&item), main);
                 player.play();
                 (
-                    MainThreadBound::new(player, main),
-                    MainThreadBound::new(watches.to_vec(), main),
+                    MainThreadBound::new((player, watches), main),
                     Shared {
                         item,
                         output,
@@ -143,8 +141,7 @@ impl Playing {
             given.end();
         });
         Ok(Self {
-            player,
-            watches,
+            player: Some(player),
             pictures,
             is_over,
             thread: Some(thread),
@@ -166,13 +163,27 @@ impl Drop for Playing {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // SAFETY: this is the main thread, and each watch is the center's own.
-        self.player.get_on_main(|player| unsafe { player.pause() });
-        self.watches.get_on_main(|watches| {
-            for watch in watches {
-                unsafe { NSNotificationCenter::defaultCenter().removeObserver(watch.as_ref()) };
+        let Some(player) = self.player.take() else {
+            return;
+        };
+        let stop = move |main| {
+            let (player, watches) = player.into_inner(main);
+            // SAFETY: this is the main thread, and each watch is the center's own.
+            unsafe {
+                player.pause();
+                for watch in watches {
+                    NSNotificationCenter::defaultCenter().removeObserver(watch.as_ref());
+                }
             }
-        });
+        };
+        match MainThreadMarker::new() {
+            Some(main) => stop(main),
+            // The main thread may itself be waiting for whoever drops this.
+            None => DispatchQueue::main().exec_async(move || {
+                // SAFETY: the main queue runs on the main thread.
+                stop(unsafe { MainThreadMarker::new_unchecked() });
+            }),
+        }
     }
 }
 

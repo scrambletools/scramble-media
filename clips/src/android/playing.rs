@@ -7,7 +7,7 @@ use std::time::Duration;
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
 
-use super::gl::Drawing;
+use super::gl::{Drawing, Screen};
 use super::java::{self, Java};
 use crate::{Frames, Result, failed, fitted};
 
@@ -21,9 +21,7 @@ pub struct Playing {
 impl Playing {
     pub fn start(clip: &str, side: u32) -> Result<Self> {
         let (_, size) = super::film::look(clip)?;
-        let size = size
-            .map(|size| fitted(size, side))
-            .map(|(width, height)| (width as i32, height as i32));
+        let size = size.map(|size| fitted(size, side));
         let (pictures, is_over) = (
             Arc::new(Frames::default()),
             Arc::new(AtomicBool::new(false)),
@@ -68,25 +66,27 @@ fn play(
     env: &mut JNIEnv,
     context: &JObject,
     clip: &str,
-    size: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
     pictures: &Frames,
     started: &Sender<()>,
 ) -> Java<()> {
-    let drawing = size.and_then(Drawing::aside);
+    let mut shown = size.and_then(|size| {
+        let shape = (size.0 as i32, size.1 as i32);
+        let drawing = Drawing::aside(shape)?;
+        let screen = Screen::new(drawing.texture, shape)?;
+        Some(Shown {
+            screen,
+            drawing,
+            size,
+        })
+    });
     let player = env.new_object("android/media/MediaPlayer", "()V", &[])?;
-    let texture = match &drawing {
-        Some(drawing) => {
-            let name = JValue::Int(drawing.texture as i32);
-            Some(env.new_object("android/graphics/SurfaceTexture", "(I)V", &[name])?)
-        }
-        None => None,
-    };
     let result = run(
         env,
         context,
         clip,
         &player,
-        texture.as_ref().zip(drawing.as_ref()),
+        shown.as_mut(),
         pictures,
         started,
     );
@@ -94,10 +94,13 @@ fn play(
         env.exception_clear()?;
     }
     env.call_method(&player, "release", "()V", &[])?;
-    if let Some(texture) = texture {
-        env.call_method(texture, "release", "()V", &[])?;
-    }
     result
+}
+
+struct Shown {
+    screen: Screen,
+    drawing: Drawing,
+    size: (u32, u32),
 }
 
 fn run(
@@ -105,7 +108,7 @@ fn run(
     context: &JObject,
     clip: &str,
     player: &JObject,
-    screen: Option<(&JObject, &Drawing)>,
+    mut shown: Option<&mut Shown>,
     pictures: &Frames,
     started: &Sender<()>,
 ) -> Java<()> {
@@ -127,11 +130,11 @@ fn run(
             &[JValue::from(&from)],
         )?;
     }
-    if let Some((texture, _)) = screen {
+    if let Some(shown) = &shown {
         let surface = env.new_object(
             "android/view/Surface",
             "(Landroid/graphics/SurfaceTexture;)V",
-            &[JValue::from(texture)],
+            &[JValue::from(&*shown.screen.java)],
         )?;
         env.call_method(
             player,
@@ -144,26 +147,13 @@ fn run(
     env.call_method(player, "start", "()V", &[])?;
     let _ = started.send(());
 
-    let placing = env.new_float_array(16)?;
-    let mut last = 0;
     loop {
         let goes_on =
             env.call_method(player, "isPlaying", "()Z", &[])?.z()? && !pictures.has_ended();
-        if let Some((texture, drawing)) = screen {
-            env.call_method(texture, "updateTexImage", "()V", &[])?;
-            let time = env.call_method(texture, "getTimestamp", "()J", &[])?.j()?;
-            if time != last {
-                last = time;
-                env.call_method(
-                    texture,
-                    "getTransformMatrix",
-                    "([F)V",
-                    &[JValue::from(&placing)],
-                )?;
-                let mut values = [0.0; 16];
-                env.get_float_array_region(&placing, 0, &mut values)?;
-                pictures.give(drawing.read(&values));
-            }
+        if let Some(shown) = &mut shown
+            && let Some(placing) = shown.screen.next()
+        {
+            pictures.give(shown.drawing.read(&placing, shown.size));
         }
         if !goes_on {
             return Ok(());
