@@ -60,6 +60,7 @@ pub(crate) fn fitted((width, height): (u32, u32), side: u32) -> (u32, u32) {
     (fit(width), fit(height))
 }
 
+#[cfg(any(target_os = "android", target_os = "linux", windows, test))]
 /// Keeps every so-manyth pixel until the picture fits the side.
 pub(crate) fn shrunk(picture: Picture, side: u32) -> Picture {
     let step = picture.width.max(picture.height).div_ceil(side).max(1);

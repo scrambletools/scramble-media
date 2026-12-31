@@ -11,17 +11,33 @@ repository = "https://github.com/scrambletools/scramble-media"
 name = "android"
 crate-type = ["cdylib"]
 
+[[test]]
+name = "clips"
+harness = false
+
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.21", default-features = false }
-ndk = { version = "0.9", default-features = false, features = ["api-level-28", "audio", "media", "nativewindow"] }
-ndk-sys = { version = "0.6", features = ["media"] }
+ndk = { version = "0.9", default-features = false, features = ["api-level-28", "media", "nativewindow"] }
+ndk-sys = { version = "0.6", features = ["audio", "media"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "objc2-quartz-core", "AVAsset", "AVAssetExportSession", "AVAssetTrack", "AVAssetTrackSegment", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVAudioSettings", "AVCaptureAudioDataOutput", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVComposition", "AVCompositionTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVVideoSettings"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes", "AVAudioSettings"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFDictionary"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "CMTimeRange", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTCompressionSession", "VTErrors", "VTSession", "objc2-core-media", "objc2-core-video"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

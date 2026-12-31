@@ -138,11 +138,9 @@ fn run(folder: &Path) {
         studio.play(address, 640).unwrap();
         assert!(studio.pictures().unwrap().next().is_some());
     });
-    check("join", shared::pictures_become_videos_that_join);
-    check("largest size", shared::the_largest_size_can_be_recorded);
-    check("end by itself", shared::a_recording_ends_by_itself);
-    check("another size", shared::a_picture_of_another_size_is_refused);
-    check("speed", shared::writing_takes);
+    for (name, run) in shared::ALL {
+        check(name, run);
+    }
     say("done");
 }
 

@@ -5,6 +5,23 @@ use scramble_media_clips::{
     Error, Picture, Settings, Studio, camera_size, clip_details, join_clips, video_fits,
 };
 
+pub const ALL: [(&str, fn()); 5] = [
+    (
+        "pictures_become_videos_that_join",
+        pictures_become_videos_that_join,
+    ),
+    (
+        "the_largest_size_can_be_recorded",
+        the_largest_size_can_be_recorded,
+    ),
+    ("writing_takes", writing_takes),
+    ("a_recording_ends_by_itself", a_recording_ends_by_itself),
+    (
+        "a_picture_of_another_size_is_refused",
+        a_picture_of_another_size_is_refused,
+    ),
+];
+
 fn place(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("scramble-clips-{}-{name}", std::process::id()))
 }
@@ -35,7 +52,7 @@ fn recorded(
     studio.finish()
 }
 
-pub fn pictures_become_videos_that_join() {
+fn pictures_become_videos_that_join() {
     let mut studio = Studio::default();
 
     let size = (640, 480);
@@ -87,7 +104,7 @@ pub fn pictures_become_videos_that_join() {
     }
 }
 
-pub fn the_largest_size_can_be_recorded() {
+fn the_largest_size_can_be_recorded() {
     let sizes = [
         (4096, 4096),
         (4096, 2304),
@@ -106,7 +123,7 @@ pub fn the_largest_size_can_be_recorded() {
     std::fs::remove_file(&file).unwrap();
 }
 
-pub fn writing_takes() {
+fn writing_takes() {
     let file = place("measured.mp4");
     for size in [(1080, 1080), (1920, 1080), (3840, 2160)] {
         let mut studio = Studio::default();
@@ -123,7 +140,7 @@ pub fn writing_takes() {
     let _ = std::fs::remove_file(&file);
 }
 
-pub fn a_recording_ends_by_itself() {
+fn a_recording_ends_by_itself() {
     let file = place("short.mp4");
     let mut studio = Studio::new(Settings {
         longest: Some(Duration::from_millis(300)),
@@ -135,7 +152,7 @@ pub fn a_recording_ends_by_itself() {
     std::fs::remove_file(&file).unwrap();
 }
 
-pub fn a_picture_of_another_size_is_refused() {
+fn a_picture_of_another_size_is_refused() {
     let file = place("size.mp4");
     let mut studio = Studio::default();
     studio.draw((640, 480), false, &file).unwrap();

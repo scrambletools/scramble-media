@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ndk::audio::{AudioDirection, AudioFormat, AudioStream, AudioStreamBuilder};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
 };
@@ -14,6 +13,7 @@ use ndk::media::media_format::MediaFormat;
 use super::film::{Film, SECOND, Sample};
 use super::gl::Drawing;
 use super::java;
+use super::sound::Stream;
 use crate::{Camera, Error, Frames, Picture, Result, Settings, bit_rate, failed};
 
 pub use super::film::join;
@@ -126,50 +126,41 @@ fn encoder(kind: &str, format: &MediaFormat) -> Option<MediaCodec> {
 }
 
 struct Microphone {
-    stream: AudioStream,
+    stream: Stream,
     codec: MediaCodec,
 }
 
 impl Microphone {
     fn open() -> Option<Self> {
-        let stream = AudioStreamBuilder::new()
-            .ok()?
-            .direction(AudioDirection::Input)
-            .channel_count(1)
-            .sample_rate(RATE)
-            .format(AudioFormat::PCM_I16)
-            .open_stream()
-            .ok()?;
+        let stream = Stream::open(RATE)?;
         let mut format = MediaFormat::new();
         format.set_str("mime", AAC);
-        format.set_i32("sample-rate", stream.sample_rate());
+        format.set_i32("sample-rate", stream.rate());
         format.set_i32("channel-count", 1);
         format.set_i32("bitrate", 96_000);
         format.set_i32("aac-profile", 2);
         let codec = encoder(AAC, &format)?;
         codec.start().ok()?;
-        stream.request_start().ok()?;
+        stream.start()?;
         Some(Self { stream, codec })
     }
 
     /// Codes what is heard until the recording is over.
     fn record(&self, shared: &Shared) -> Result<()> {
-        let rate = i64::from(self.stream.sample_rate());
+        let rate = i64::from(self.stream.rate());
         let mut heard = [0i16; 1024];
         let (mut began, mut samples) = (None, 0);
         while !shared.is_over() {
-            // SAFETY: there is room for as many samples as are asked for.
-            let read = unsafe {
-                self.stream
-                    .read(heard.as_mut_ptr().cast(), heard.len() as i32, 100_000_000)
-            };
-            let read = read.map_err(failed)?;
+            let read = self
+                .stream
+                .read(&mut heard)
+                .ok_or_else(|| failed("the microphone went away"))?;
             if read == 0 {
                 continue;
             }
             let began =
-                *began.get_or_insert_with(|| shared.clock.now() - i64::from(read) * SECOND / rate);
-            let mut rest = &heard[..read as usize];
+                *began.get_or_insert_with(|| shared.clock.now() - read as i64 * SECOND / rate);
+            let mut rest = &heard[..read];
             while !rest.is_empty() && !shared.is_over() {
                 let count = self
                     .feed(rest, began + samples * SECOND / rate, 0)?
@@ -179,7 +170,7 @@ impl Microphone {
                 shared.pass_on(&self.codec, false, Duration::ZERO)?;
             }
         }
-        let _ = self.stream.request_stop();
+        self.stream.stop();
         let (end, asked) = (began.unwrap_or(0) + samples * SECOND / rate, Instant::now());
         while self.feed(&[], end, END)?.is_none() && asked.elapsed() < FINISH_WAIT {
             shared.pass_on(&self.codec, false, Duration::ZERO)?;

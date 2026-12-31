@@ -245,13 +245,8 @@ impl Extractor {
         let unplayable = || failed("that is not sound or video that can be played");
         let status = if clip.starts_with("https://") {
             let address = std::ffi::CString::new(clip).map_err(failed)?;
-            // SAFETY: the address ends with a zero. Android asks for a thread of the Java machine here.
-            java::with(|_, _| {
-                Ok(unsafe {
-                    ffi::AMediaExtractor_setDataSource(pointer.as_ptr(), address.as_ptr())
-                })
-            })
-            .ok_or_else(unplayable)?
+            // SAFETY: the address ends with a zero.
+            unsafe { ffi::AMediaExtractor_setDataSource(pointer.as_ptr(), address.as_ptr()) }
         } else {
             let file = if clip.starts_with("content://") {
                 // SAFETY: the open file was handed over.
@@ -323,6 +318,11 @@ impl Drop for Extractor {
 
 /// What a clip holds, and the size of its pictures when they stand upright.
 pub fn look(clip: &str) -> Result<(Details, Option<(u32, u32)>)> {
+    // An address is opened and closed through the Java machine.
+    java::with(|_, _| Ok(look_at(clip))).unwrap_or(Err(Error::Unavailable))
+}
+
+fn look_at(clip: &str) -> Result<(Details, Option<(u32, u32)>)> {
     let held = Extractor::open(clip)?;
     let (pictures, sound) = (held.format("video/"), held.format("audio/"));
     if pictures.is_none() && sound.is_none() {

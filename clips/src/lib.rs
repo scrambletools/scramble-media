@@ -4,10 +4,17 @@
 mod frames;
 mod studio;
 #[cfg_attr(target_os = "android", path = "android/mod.rs")]
+#[cfg_attr(any(target_os = "ios", target_os = "macos"), path = "apple/mod.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 #[cfg_attr(windows, path = "windows/mod.rs")]
 #[cfg_attr(
-    not(any(target_os = "android", target_os = "linux", windows)),
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        windows
+    )),
     path = "none.rs"
 )]
 mod system;
