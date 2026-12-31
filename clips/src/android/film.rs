@@ -133,7 +133,6 @@ impl Film {
         self.began.is_some_and(|began| time - began >= self.longest)
     }
 
-    /// The end of a recording that ends at this time.
     pub fn end(&self, time: i64) -> i64 {
         self.began
             .map_or(time, |began| time.min(began.saturating_add(self.longest)))

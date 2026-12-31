@@ -135,7 +135,6 @@ fn encoder(kind: &str, format: &MediaFormat) -> Option<MediaCodec> {
     Some(codec)
 }
 
-/// How long so many samples are.
 fn length(samples: i64) -> i64 {
     samples * SECOND / i64::from(RATE)
 }
@@ -241,7 +240,6 @@ struct Given {
     time: i64,
 }
 
-/// The encoder of pictures, and what draws them onto its window.
 struct Painter<'a> {
     drawing: Drawing,
     codec: MediaCodec,
@@ -280,7 +278,6 @@ impl<'a> Painter<'a> {
         })
     }
 
-    /// Codes what is in the drawing's texture.
     fn show(&mut self, placing: [f32; 16], shape: (u32, u32), time: i64) -> Result<()> {
         if !self.drawing.show(&placing, shape, time * 1000) {
             return Err(failed("a picture could not be written"));
@@ -308,7 +305,6 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// Codes the camera's pictures straight from the graphics chip until the recording is over.
 fn film(
     front: bool,
     side: u32,
@@ -517,7 +513,6 @@ impl Recording {
         self.preview.clone()
     }
 
-    /// Ends every thread, and says the first problem any of them had.
     fn join(&mut self) -> Result<()> {
         self.preview.end();
         self.shared.end();
@@ -543,7 +538,6 @@ impl Recording {
         if written.is_err() {
             return ended.and(written);
         }
-        // What was written before a problem is worth keeping.
         self.file = PathBuf::new();
         Ok(())
     }

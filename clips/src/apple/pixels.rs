@@ -44,7 +44,6 @@ unsafe extern "C" {
     ) -> isize;
 }
 
-/// A picture on its way through several steps.
 struct Steps {
     held: Vec<u8>,
     seen: Rows,

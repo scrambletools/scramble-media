@@ -164,7 +164,6 @@ pub const UPRIGHT: [f32; 16] = [
 ];
 static CORNERS: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
-/// Where the camera or a decoder leaves its pictures for the graphics chip.
 pub struct Screen {
     texture: SurfaceTexture,
     pub java: GlobalRef,
@@ -436,7 +435,6 @@ impl Drawing {
     }
 }
 
-/// Fills the texture that is bound, or only makes room for its pixels.
 unsafe fn put_pixels((width, height): (i32, i32), pixels: *const c_void) {
     // SAFETY: whoever calls this has as many pixels as the size asks for, and a context.
     unsafe {

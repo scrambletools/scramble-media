@@ -232,7 +232,6 @@ impl Drop for Manager {
     }
 }
 
-/// The shape of most sensors.
 const PHOTO: (i32, i32) = (4, 3);
 const VIDEO: (i32, i32) = (16, 9);
 
@@ -276,7 +275,6 @@ extern "C" fn device_failed(is_gone: *const AtomicBool, device: Pointer, _error:
 
 extern "C" fn unheard(_context: *const c_void, _session: Pointer) {}
 
-/// A camera filling a window with pictures.
 struct Running {
     session: Pointer,
     request: Pointer,
@@ -401,12 +399,10 @@ fn picture(image: &Image, quarters: u8, mirrored: bool) -> Option<Picture> {
     yuv.upright(quarters, mirrored)
 }
 
-/// A camera that is opened again when it stalls.
 pub struct Feed {
     running: Option<Running>,
     window: NativeWindow,
     pub camera: Placed,
-    /// The quarters by which the screen is turned.
     pub screen: u8,
     looked: Instant,
     last: Instant,

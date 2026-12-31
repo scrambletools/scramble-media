@@ -9,7 +9,6 @@ const WAIT: i64 = 100_000_000;
 pub struct Stream(NonNull<ffi::AAudioStream>);
 
 impl Stream {
-    /// Runs once it is open.
     pub fn open(rate: i32) -> Option<Self> {
         let (mut builder, mut stream) = (null_mut(), null_mut());
         // SAFETY: each thing made is checked, and the builder is freed once.
@@ -28,8 +27,7 @@ impl Stream {
         }
     }
 
-    /// How many samples came by now, waiting a moment for them. None once the system has ended the stream, as it does
-    /// when a headset is plugged in or out.
+    /// How many samples came by now. None once the system has ended the stream, as with a headset plugged in or out.
     pub fn read(&self, room: &mut [i16]) -> Option<usize> {
         let (into, count) = (room.as_mut_ptr().cast(), room.len() as i32);
         // SAFETY: there is room for as many samples as are asked for.

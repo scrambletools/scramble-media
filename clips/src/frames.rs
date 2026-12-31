@@ -60,8 +60,7 @@ pub(crate) fn fitted((width, height): (u32, u32), side: u32) -> (u32, u32) {
     (fit(width), fit(height))
 }
 
-/// Where a texture holds the pictures of a camera when the screen is turned by so many quarters, and as in a mirror if
-/// asked.
+/// Where a texture holds a camera's pictures when the screen is turned by so many quarters.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn turned(placing: &[f32; 16], screen: u8, mirrored: bool) -> [f32; 16] {
     let place = |across: f32, up: f32| {
@@ -89,7 +88,6 @@ pub(crate) fn turned(placing: &[f32; 16], screen: u8, mirrored: bool) -> [f32; 1
 }
 
 #[cfg(any(target_os = "android", target_os = "linux", windows, test))]
-/// Makes one pixel of so many squared that the picture fits the side.
 pub(crate) fn shrunk(picture: Picture, side: u32) -> Picture {
     let step = picture.width.max(picture.height).div_ceil(side).max(1);
     if step == 1 {

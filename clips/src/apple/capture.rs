@@ -194,8 +194,7 @@ pub struct Capture {
 unsafe impl Send for Capture {}
 
 impl Capture {
-    /// `wanted` picks a camera and how long the longer side of its pictures is. `take` is told whether there is a
-    /// microphone.
+    /// `wanted` picks a camera and its pictures' longer side. `take` is told whether there is a microphone.
     pub fn start(
         wanted: Option<(bool, u32)>,
         sound: bool,

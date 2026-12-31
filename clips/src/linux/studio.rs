@@ -214,7 +214,6 @@ impl Pictures {
         })
     }
 
-    /// The sound ends with the camera.
     fn of_camera(
         camera: Camera,
         first: Picture,
