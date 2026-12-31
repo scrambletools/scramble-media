@@ -17,7 +17,7 @@ echo no | "$bin/avdmanager" create avd --force --name clips --package "$image" -
 "$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
     -camera-back emulated -camera-front emulated >"$out/emulator.txt" 2>&1 &
 emulator=$!
-trap 'kill "$emulator" 2>/dev/null || true' EXIT
+trap 'kill "$emulator" ${log:+"$log"} 2>/dev/null || true' EXIT
 ADB_WAIT=300 "$adb" wait-for-device
 for _ in $(seq 150); do
     [ "$(ADB_WAIT=10 "$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
@@ -29,15 +29,22 @@ for permission in CAMERA RECORD_AUDIO; do
     "$adb" shell pm grant "$app" "android.permission.$permission"
 done
 "$adb" logcat -c || true
+ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
+log=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
-said() { "$adb" logcat -d -s clips:I | sed -n 's/^.* clips *: //p'; }
+said() { sed -n 's/^.* clips *: //p' "$out/log.txt" | tr -d '\r'; }
 for _ in $(seq 120); do
     said | grep -qx done && break
+    if ! kill -0 "$emulator" 2>/dev/null; then
+        said
+        echo "the emulator itself ended:"
+        tail -n 40 "$out/emulator.txt"
+        exit 1
+    fi
     "$adb" shell pidof "$app" >/dev/null || break
     sleep 2
 done
 said
-"$adb" logcat -d >"$out/log.txt"
 for name in back front drawn; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
     echo "== $name.mp4"
