@@ -91,11 +91,11 @@ fn film_while(asked: &str, file: &Path) -> (f32, f32) {
     film(3);
     say(&format!("PLEASE {asked}"));
     film(6);
+    let filmed = began.elapsed().as_secs_f32();
     assert!(studio.is_recording());
     studio.finish().unwrap();
     assert!(!studio.is_recording());
     let details = clip_details(&file.to_string_lossy()).unwrap();
-    let filmed = began.elapsed().as_secs_f32();
     say(&format!("{asked}: {details:?} in {filmed} seconds"));
     (details.seconds, filmed)
 }
@@ -129,7 +129,7 @@ fn run(folder: &Path) {
     });
     check("a headset doesn't end a recording", || {
         let (seconds, filmed) = film_while("plug a headset in", &folder.join("headset.mp4"));
-        assert!(filmed - seconds < 2.0);
+        assert!((filmed - seconds).abs() < 1.0);
     });
     check("a headset doesn't end a sound", || {
         let file = folder.join("unplugged.m4a");

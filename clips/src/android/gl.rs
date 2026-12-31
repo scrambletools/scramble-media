@@ -158,6 +158,10 @@ const FROM_SCREEN: &CStr = c"
         gl_FragColor = vec4(texture2D(picture, place).rgb, 1.0);
     }
 ";
+/// A picture's first row is its top one, and a texture's is its bottom one.
+pub const UPRIGHT: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+];
 static CORNERS: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
 /// Where the camera or a decoder leaves its pictures for the graphics chip.
@@ -364,24 +368,16 @@ impl Drawing {
         Some(())
     }
 
-    /// Gives the encoder a picture for a time in nanoseconds.
-    pub fn show_picture(&self, picture: &Picture, time: i64) -> bool {
-        let shape = (picture.width, picture.height);
-        if picture.pixels.len() < shape.0 as usize * shape.1 as usize * 4 {
-            return false;
+    /// Puts a picture into the texture, where it lies [`UPRIGHT`].
+    pub fn fill(&self, picture: &Picture) -> bool {
+        let (width, height) = (picture.width, picture.height);
+        let is_whole = picture.pixels.len() >= width as usize * height as usize * 4;
+        if is_whole {
+            let pixels = picture.pixels.as_ptr().cast();
+            // SAFETY: the context is this thread's, and the picture has all the pixels its size asks for.
+            unsafe { put_pixels((width as i32, height as i32), pixels) };
         }
-        // A picture's first row is its top one, and a texture's is its bottom one.
-        let placing = [
-            1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
-        ];
-        // SAFETY: the context is this thread's, and the picture has all the pixels its size asks for.
-        unsafe {
-            put_pixels(
-                (shape.0 as i32, shape.1 as i32),
-                picture.pixels.as_ptr().cast(),
-            )
-        };
-        self.show(&placing, shape, time)
+        is_whole
     }
 
     /// Gives the encoder what is in the texture for a time in nanoseconds. One of another shape gets black bars.

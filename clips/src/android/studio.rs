@@ -11,7 +11,7 @@ use ndk::media::media_format::MediaFormat;
 
 use super::camera::{Feed, Placed};
 use super::film::{Film, SECOND, Sample};
-use super::gl::{Drawing, Screen};
+use super::gl::{Drawing, Screen, UPRIGHT};
 use super::java;
 use super::sound::Stream;
 use crate::frames::turned;
@@ -28,6 +28,7 @@ const REOPEN_WAIT: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_secs(8);
 const CONFIG: u32 = 2;
 const END: u32 = 4;
+const FRAME: i64 = SECOND / 30;
 const FINISH_WAIT: Duration = Duration::from_secs(10);
 
 pub fn details(clip: &str) -> Result<crate::Details> {
@@ -240,33 +241,71 @@ struct Given {
     time: i64,
 }
 
-/// `preview` asks for a drawing of the camera's pictures, which can then be read up to this side.
-fn picture_encoder(
-    (width, height): (i32, i32),
-    preview: Option<i32>,
-) -> Option<(MediaCodec, Drawing)> {
-    let mut format = MediaFormat::new();
-    format.set_str("mime", H264);
-    for (name, value) in [
-        ("width", width),
-        ("height", height),
-        // COLOR_FormatSurface
-        ("color-format", 0x7f00_0789),
-        ("bitrate", bit_rate((width as u32, height as u32)) as i32),
-        ("frame-rate", 30),
-        ("i-frame-interval", 1),
-        // BT.709, limited range, as other videos have.
-        ("color-standard", 1),
-        ("color-range", 2),
-        ("color-transfer", 3),
-    ] {
-        format.set_i32(name, value);
+/// The encoder of pictures, and what draws them onto its window.
+struct Painter<'a> {
+    drawing: Drawing,
+    codec: MediaCodec,
+    shared: &'a Shared,
+    last: Option<([f32; 16], (u32, u32), i64)>,
+}
+
+impl<'a> Painter<'a> {
+    /// `preview` asks for a drawing of the camera's pictures, which can then be read up to this side.
+    fn new((width, height): (i32, i32), preview: Option<i32>, shared: &'a Shared) -> Option<Self> {
+        let mut format = MediaFormat::new();
+        format.set_str("mime", H264);
+        for (name, value) in [
+            ("width", width),
+            ("height", height),
+            // COLOR_FormatSurface
+            ("color-format", 0x7f00_0789),
+            ("bitrate", bit_rate((width as u32, height as u32)) as i32),
+            ("frame-rate", 30),
+            ("i-frame-interval", 1),
+            // BT.709, limited range, as other videos have.
+            ("color-standard", 1),
+            ("color-range", 2),
+            ("color-transfer", 3),
+        ] {
+            format.set_i32(name, value);
+        }
+        let codec = encoder(H264, &format)?;
+        let window = codec.create_input_surface().ok()?;
+        codec.start().ok()?;
+        Some(Self {
+            drawing: Drawing::onto(&window, (width, height), preview)?,
+            codec,
+            shared,
+            last: None,
+        })
     }
-    let codec = encoder(H264, &format)?;
-    let window = codec.create_input_surface().ok()?;
-    codec.start().ok()?;
-    let drawing = Drawing::onto(&window, (width, height), preview)?;
-    Some((codec, drawing))
+
+    /// Codes what is in the drawing's texture.
+    fn show(&mut self, placing: [f32; 16], shape: (u32, u32), time: i64) -> Result<()> {
+        if !self.drawing.show(&placing, shape, time * 1000) {
+            return Err(failed("a picture could not be written"));
+        }
+        self.last = Some((placing, shape, time));
+        self.shared.pass_on(&self.codec, true, Duration::ZERO)?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        // Android 9 shows the last picture only for as long as the one before, so it comes again at the end.
+        if let Some((placing, shape, last)) = self.last {
+            let end = self.shared.end();
+            let end = self.shared.with(|film| film.end(end)).unwrap_or(end);
+            for time in [end - 2 * FRAME, end - FRAME] {
+                if time > last {
+                    self.show(placing, shape, time)?;
+                }
+            }
+        }
+        self.codec
+            .set_signal_end_of_input_stream()
+            .map_err(failed)?;
+        self.shared.pass_on_rest(&self.codec, true)
+    }
 }
 
 /// Codes the camera's pictures straight from the graphics chip until the recording is over.
@@ -284,8 +323,9 @@ fn film(
         _ => (height as u32, width as u32),
     };
     let size = even(upright(camera.quarters(camera.screen())));
-    let (codec, drawing) = picture_encoder(size, Some(side as i32)).ok_or(Error::Unavailable)?;
-    let mut screen = Screen::new(drawing.texture, (width, height)).ok_or(Error::Unavailable)?;
+    let mut painter = Painter::new(size, Some(side as i32), shared).ok_or(Error::Unavailable)?;
+    let mut screen =
+        Screen::new(painter.drawing.texture, (width, height)).ok_or(Error::Unavailable)?;
     let mut feed = Feed::open(camera, screen.window().ok_or(Error::Unavailable)?)?;
     let (asked, mut started) = (Instant::now(), Some(started));
     let mut came = false;
@@ -305,17 +345,17 @@ fn film(
             let _ = started.send(());
         }
         let shape = upright(feed.camera.quarters(feed.screen));
-        preview.give(drawing.read(&turned(&placing, feed.screen, false), fitted(shape, side)));
+        preview.give(
+            painter
+                .drawing
+                .read(&turned(&placing, feed.screen, false), fitted(shape, side)),
+        );
         // The front camera's pictures are as in a mirror, which only the person filmed wants to see.
         let placing = turned(&placing, feed.screen, feed.camera.is_front());
-        if !drawing.show(&placing, shape, time * 1000) {
-            return Err(failed("a picture could not be written"));
-        }
-        shared.pass_on(&codec, true, Duration::ZERO)?;
+        painter.show(placing, shape, time)?;
     }
     drop(feed);
-    codec.set_signal_end_of_input_stream().map_err(failed)?;
-    shared.pass_on_rest(&codec, true)
+    painter.finish()
 }
 
 /// Codes the pictures given until nobody can give more.
@@ -325,7 +365,7 @@ fn draw(
     shared: &Shared,
     started: &Sender<bool>,
 ) -> Result<()> {
-    let Some((codec, drawing)) = picture_encoder(size, None) else {
+    let Some(mut painter) = Painter::new(size, None, shared) else {
         let _ = started.send(false);
         return Err(Error::Unavailable);
     };
@@ -335,13 +375,12 @@ fn draw(
         if shared.is_full() {
             continue;
         }
-        if !drawing.show_picture(&picture, time * 1000) {
+        if !painter.drawing.fill(&picture) {
             return Err(failed("a picture could not be written"));
         }
-        shared.pass_on(&codec, true, Duration::ZERO)?;
+        painter.show(UPRIGHT, (picture.width, picture.height), time)?;
     }
-    codec.set_signal_end_of_input_stream().map_err(failed)?;
-    shared.pass_on_rest(&codec, true)
+    painter.finish()
 }
 
 pub struct Recording {

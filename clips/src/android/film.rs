@@ -133,6 +133,12 @@ impl Film {
         self.began.is_some_and(|began| time - began >= self.longest)
     }
 
+    /// The end of a recording that ends at this time.
+    pub fn end(&self, time: i64) -> i64 {
+        self.began
+            .map_or(time, |began| time.min(began.saturating_add(self.longest)))
+    }
+
     pub fn without_sound(&mut self) {
         self.sound = None;
     }
@@ -225,8 +231,8 @@ impl Film {
             .as_ref()
             .or(self.sound.as_ref())
             .map_or(0, |track| track.number);
-        self.muxer
-            .finish(track, (time - began).clamp(0, self.longest))
+        let end = self.end(time);
+        self.muxer.finish(track, (end - began).max(0))
     }
 }
 
