@@ -10,8 +10,8 @@ screen and cameras, exports edits, and makes thumbnails and waveforms.
 
 For calls over the internet, its `call` module codes a camera's pictures
 as H.264 on the graphics card (NVENC, VA-API, AMF, Quick Sync, Media
-Foundation or VideoToolbox) or by Cisco's OpenH264, and a microphone's
-sound as Opus, its echo and noise taken out by
+Foundation or VideoToolbox), by the phone's encoder on Android, or by
+Cisco's OpenH264, and a microphone's sound as Opus, its echo and noise taken out by
 [sonora](https://crates.io/crates/sonora), WebRTC's sound processing in
 Rust. It plays the other side's sound through a jitter buffer.
 
@@ -82,8 +82,9 @@ set `LIBCLANG_PATH` to LLVM's `bin` folder, unpack a shared FFmpeg build
 set `FFMPEG_DIR` to it, with its `bin` folder on the `PATH`.
 
 For Android, `android/ffmpeg.sh arm64-v8a <folder>` (or `x86_64`) builds an
-LGPL FFmpeg with OpenSSL and dav1d, and puts their licenses beside it. It
-needs `ANDROID_NDK_HOME`, meson, ninja and pkg-config. Set `FFMPEG_DIR` to
+LGPL FFmpeg with OpenSSL and dav1d, and puts their licenses beside it. An
+app with calls adds `opus` at the end, for their sound, which takes CMake too.
+It needs `ANDROID_NDK_HOME`, meson, ninja and pkg-config. Set `FFMPEG_DIR` to
 the folder and build with scramble-ui's `android/cargo.sh`, then ship the
 libraries in the folder's `lib` with the app. Call `android::set_java`
 before anything else here;

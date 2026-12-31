@@ -1,7 +1,7 @@
 //! A call's pictures coded as H.264 in Annex B, with no B pictures, by
 //! the best encoder this computer has, as a browser picks one: the
 //! graphics card's own (NVENC, VA-API, AMF, Quick Sync, Media Foundation
-//! or VideoToolbox), then Cisco's OpenH264 where the person downloaded
+//! or VideoToolbox) or the phone's, then Cisco's OpenH264 where the person downloaded
 //! it. The bits a second follow what the network bears, and a key
 //! picture comes whenever the other side asks.
 
@@ -20,7 +20,7 @@ use openh264::formats::YUVSlices;
 
 use crate::ffi::{self, HardwareFrames};
 
-/// The largest picture a call sends: 720p, its shape kept.
+/// The largest picture a call sends: 720p, on its side for one taller than wide, its shape kept.
 pub const MOST_SIZE: (u32, u32) = (1280, 720);
 
 /// The fewest bits a second a picture is coded at.
@@ -49,6 +49,9 @@ pub enum Candidate {
         node: String,
         driver: Option<String>,
     },
+    /// Android's own encoder.
+    #[cfg(target_os = "android")]
+    MediaCodec,
     /// Cisco's OpenH264, from the library at this path.
     OpenH264(PathBuf),
 }
@@ -62,6 +65,8 @@ impl std::fmt::Display for Candidate {
                 driver: Some(driver),
             } => write!(formatter, "h264_vaapi on {node} ({driver})"),
             Self::Vaapi { node, driver: None } => write!(formatter, "h264_vaapi on {node}"),
+            #[cfg(target_os = "android")]
+            Self::MediaCodec => formatter.write_str("MediaCodec"),
             Self::OpenH264(_) => formatter.write_str("OpenH264"),
         }
     }
@@ -70,6 +75,9 @@ impl std::fmt::Display for Candidate {
 /// The encoders to try on this computer, the best first, ending with
 /// OpenH264 from `openh264` when given.
 pub fn candidates(openh264: Option<&Path>) -> Vec<Candidate> {
+    #[cfg(target_os = "android")]
+    let mut found = vec![Candidate::MediaCodec];
+    #[cfg(not(target_os = "android"))]
     let mut found: Vec<Candidate> = if cfg!(target_vendor = "apple") {
         vec![Candidate::Ffmpeg("h264_videotoolbox")]
     } else if cfg!(windows) {
@@ -94,6 +102,7 @@ pub fn candidates(openh264: Option<&Path>) -> Vec<Candidate> {
 /// kernel driver, as one set for the whole system (LIBVA_DRIVER_NAME)
 /// may name another card's. NVIDIA's are left out: its VA-API driver
 /// only decodes, and NVENC codes on them.
+#[cfg(not(target_os = "android"))]
 fn vaapi_nodes() -> Vec<(String, Option<String>)> {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return Vec::new();
@@ -176,6 +185,8 @@ enum Engine {
         /// number.
         times: VecDeque<(i64, Duration)>,
     },
+    #[cfg(target_os = "android")]
+    MediaCodec(super::mediacodec::Encoder),
     OpenH264(Box<OpenH264Encoder>),
 }
 
@@ -251,8 +262,13 @@ impl PictureCoder {
         if change && !reopen {
             opened.bits = self.bits;
             opened.since = Instant::now();
-            if let Engine::Ffmpeg { encoder, .. } = &mut opened.engine {
-                ffi::set_bit_rate(encoder, i64::try_from(self.bits).unwrap_or(i64::MAX));
+            match &mut opened.engine {
+                Engine::Ffmpeg { encoder, .. } => {
+                    ffi::set_bit_rate(encoder, i64::try_from(self.bits).unwrap_or(i64::MAX));
+                }
+                #[cfg(target_os = "android")]
+                Engine::MediaCodec(encoder) => encoder.set_bits(self.bits),
+                Engine::OpenH264(_) => {}
             }
         }
         let key = std::mem::take(&mut self.key_wanted)
@@ -293,6 +309,10 @@ impl PictureCoder {
             let _ = encoder.send_eof();
             opened.engine.receive(&mut coded);
         }
+        #[cfg(target_os = "android")]
+        if let Engine::MediaCodec(encoder) = &mut opened.engine {
+            encoder.finish(&mut coded);
+        }
         coded
     }
 
@@ -315,6 +335,12 @@ impl PictureCoder {
             let candidate = &self.candidates[index];
             let engine = match candidate {
                 Candidate::OpenH264(path) => open_openh264(path, self.rate, self.bits),
+                #[cfg(target_os = "android")]
+                Candidate::MediaCodec => {
+                    super::mediacodec::Encoder::open(size, self.rate, self.bits, KEY_EVERY)
+                        .map(|encoder| (encoder.pixel(), encoder))
+                        .map(|(pixel, encoder)| (Engine::MediaCodec(encoder), pixel))
+                }
                 _ => open_ffmpeg(candidate, size, self.rate, self.bits),
             };
             let Some((engine, pixel)) = engine else {
@@ -350,8 +376,14 @@ impl PictureCoder {
 }
 
 /// The size pictures `shape` big are coded at: no larger than `most`
-/// either way, nor than they are, their shape kept, with even sides.
+/// either way, turned on its side for pictures taller than wide, nor than
+/// they are, their shape kept, with even sides.
 fn fitted_size(shape: (u32, u32), most: (u32, u32)) -> (u32, u32) {
+    let most = if shape.1 > shape.0 {
+        (most.1, most.0)
+    } else {
+        most
+    };
     let (width, height) = (u64::from(shape.0.max(2)), u64::from(shape.1.max(2)));
     let scale_width = u64::from(most.0).min(width);
     let scale_height = u64::from(most.1).min(height);
@@ -360,7 +392,9 @@ fn fitted_size(shape: (u32, u32), most: (u32, u32)) -> (u32, u32) {
     } else {
         ((scale_height * width + height / 2) / height, scale_height)
     };
-    let even = |value: u64| (u32::try_from(value).unwrap_or(u32::MAX) & !1).max(2);
+    // Android's encoders all take sides that are whole macroblocks, and few others.
+    let step = if cfg!(target_os = "android") { 16 } else { 2 };
+    let even = |value: u64| (u32::try_from(value).unwrap_or(u32::MAX) & !(step - 1)).max(step);
     (even(fit_width), even(fit_height))
 }
 
@@ -375,6 +409,8 @@ fn open_ffmpeg(
     let name = match candidate {
         Candidate::Ffmpeg(name) => name,
         Candidate::Vaapi { .. } => "h264_vaapi",
+        #[cfg(target_os = "android")]
+        Candidate::MediaCodec => return None,
         Candidate::OpenH264(_) => return None,
     };
     let codec = ffmpeg::encoder::find_by_name(name)?;
@@ -520,13 +556,12 @@ fn open_openh264(path: &Path, rate: u32, bits: u64) -> Option<(Engine, Pixel)> {
 
 impl Opened {
     fn live_rate(&self) -> bool {
-        matches!(
-            self.engine,
-            Engine::Ffmpeg {
-                live_rate: true,
-                ..
-            }
-        )
+        match self.engine {
+            Engine::Ffmpeg { live_rate, .. } => live_rate,
+            #[cfg(target_os = "android")]
+            Engine::MediaCodec(_) => true,
+            Engine::OpenH264(_) => false,
+        }
     }
 
     fn code(
@@ -587,6 +622,13 @@ impl Opened {
                 };
                 sent.map_err(|error| error.to_string())?;
                 self.engine.receive(&mut coded);
+            }
+            #[cfg(target_os = "android")]
+            Engine::MediaCodec(encoder) => {
+                let taken = encoder.code(&self.scaled, time, key, &mut coded)?;
+                if key && !taken {
+                    self.last_key = None;
+                }
             }
             Engine::OpenH264(encoder) => {
                 if key {
@@ -671,8 +713,10 @@ mod tests {
         assert_eq!(fitted_size((1280, 720), MOST_SIZE), (1280, 720));
         assert_eq!(fitted_size((640, 480), MOST_SIZE), (640, 480));
         assert_eq!(fitted_size((1440, 1080), MOST_SIZE), (960, 720));
-        assert_eq!(fitted_size((1080, 1920), MOST_SIZE), (404, 720));
-        assert_eq!(fitted_size((641, 361), MOST_SIZE), (640, 360));
+        assert_eq!(fitted_size((1080, 1920), MOST_SIZE), (720, 1280));
+        if cfg!(not(target_os = "android")) {
+            assert_eq!(fitted_size((641, 361), MOST_SIZE), (640, 360));
+        }
     }
 
     /// A picture as a camera might take it, `number` in a run: a smooth

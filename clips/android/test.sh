@@ -36,7 +36,7 @@ ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
 log=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
 said() { sed -n 's/^.* clips *: //p' "$out/log.txt" | tr -d '\r'; }
-for _ in $(seq 260); do
+for _ in $(seq 120); do
     said | grep -qx done && break
     if ! kill -0 "$emulator" 2>/dev/null; then
         said
@@ -48,9 +48,6 @@ for _ in $(seq 260); do
     sleep 2
 done
 said
-grep -aE 'amera3|CameraDevice|CameraService|AImageReader|ACamera|BufferQueue' "$out/log.txt" | grep -avE 'chatty|TaskPersister' | cut -c7-220 | tail -150
-"$adb" shell dumpsys media.camera | head -60 || true
-exit 0
 for name in back front drawn; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
     echo "== $name.mp4"

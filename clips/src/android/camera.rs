@@ -100,6 +100,7 @@ const FACING_BACK: u8 = 1;
 const PERMISSION_DENIED: c_int = -10013;
 const FOR_RECORDING: c_int = 3;
 const YUV_420_888: i32 = 0x23;
+/// A camera that gives nothing for so long is opened again.
 const STALL: Duration = Duration::from_secs(3);
 
 struct Placed {
@@ -265,18 +266,6 @@ impl Running {
             disconnected,
             failed: device_failed,
         };
-        SEEN.iter()
-            .for_each(|seen| seen.store(0, Ordering::Relaxed));
-        let events = CaptureEvents {
-            context: null(),
-            started: began,
-            progressed: moved,
-            completed,
-            failed: capture_failed,
-            sequence_ended,
-            sequence_stopped,
-            lost,
-        };
         let session = SessionEvents {
             context: null(),
             closed: unheard,
@@ -313,7 +302,7 @@ impl Running {
                 && ACaptureRequest_addTarget(running.request, running.target) == 0
                 && ACameraCaptureSession_setRepeatingRequest(
                     running.session,
-                    (&raw const events).cast(),
+                    null(),
                     1,
                     &mut running.request,
                     null_mut(),
@@ -372,51 +361,6 @@ fn picture(image: &Image, quarters: u8, mirrored: bool) -> Option<Picture> {
     yuv.upright(quarters, mirrored)
 }
 
-static SEEN: [std::sync::atomic::AtomicU32; 5] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; 5];
-
-extern "C" fn began(_: *const c_void, _: Pointer, _: *const c_void, _time: i64) {
-    SEEN[0].fetch_add(1, Ordering::Relaxed);
-}
-extern "C" fn moved(_: *const c_void, _: Pointer, _: Pointer, _: *const c_void) {}
-extern "C" fn completed(_: *const c_void, _: Pointer, _: Pointer, _: *const c_void) {
-    SEEN[1].fetch_add(1, Ordering::Relaxed);
-}
-extern "C" fn capture_failed(_: *const c_void, _: Pointer, _: Pointer, _: *const c_void) {
-    SEEN[2].fetch_add(1, Ordering::Relaxed);
-}
-extern "C" fn sequence_ended(_: *const c_void, _: Pointer, _: c_int, _: i64) {
-    SEEN[3].fetch_add(1, Ordering::Relaxed);
-}
-extern "C" fn sequence_stopped(_: *const c_void, _: Pointer, _: c_int) {
-    SEEN[3].fetch_add(100, Ordering::Relaxed);
-}
-extern "C" fn lost(_: *const c_void, _: Pointer, _: Pointer, _: Pointer, _: i64) {
-    SEEN[4].fetch_add(1, Ordering::Relaxed);
-}
-
-#[repr(C)]
-struct CaptureEvents {
-    context: *const c_void,
-    started: extern "C" fn(*const c_void, Pointer, *const c_void, i64),
-    progressed: extern "C" fn(*const c_void, Pointer, Pointer, *const c_void),
-    completed: extern "C" fn(*const c_void, Pointer, Pointer, *const c_void),
-    failed: extern "C" fn(*const c_void, Pointer, Pointer, *const c_void),
-    sequence_ended: extern "C" fn(*const c_void, Pointer, c_int, i64),
-    sequence_stopped: extern "C" fn(*const c_void, Pointer, c_int),
-    lost: extern "C" fn(*const c_void, Pointer, Pointer, Pointer, i64),
-}
-
-fn tell(text: &str) {
-    #[link(name = "log")]
-    unsafe extern "C" {
-        fn __android_log_write(level: c_int, tag: *const c_char, text: *const c_char) -> c_int;
-    }
-    let text = CString::new(text).unwrap_or_default();
-    // SAFETY: both texts end with a zero.
-    unsafe { __android_log_write(4, c"clips".as_ptr(), text.as_ptr()) };
-}
-
 /// The front camera's pictures show what a mirror would.
 pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>) {
     if !java::allowed("CAMERA") {
@@ -444,67 +388,27 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         _ => 0,
     };
     let (mut turned, mut looked) = (quarters(), Instant::now());
-    let (mut last, mut count, mut told) = (Instant::now(), 0, 0);
+    let mut last = Instant::now();
     while !frames.has_ended() && !running.is_gone.load(Ordering::Relaxed) {
         if looked.elapsed() > Duration::from_millis(500) {
-            let asked = Instant::now();
             (turned, looked) = (quarters(), Instant::now());
-            if asked.elapsed() > Duration::from_millis(60) {
-                tell(&format!("the screen's turn took {:?}", asked.elapsed()));
-            }
         }
         match running.reader.acquire_latest_image() {
             Ok(AcquireResult::Image(image)) => {
-                count += 1;
-                if last.elapsed() > Duration::from_millis(250) || count < 8 {
-                    tell(&format!(
-                        "picture {count} after {:?}, stamped {:?}",
-                        last.elapsed(),
-                        image.timestamp().ok()
-                    ));
-                }
                 last = Instant::now();
-                told = 0;
                 let mirrored = camera.facing == Some(FACING_FRONT);
                 if let Some(picture) = picture(&image, turned % 4, mirrored) {
                     frames.give(shrunk(picture, side));
                 }
             }
             _ if last.elapsed() > STALL => {
-                let asked = Instant::now();
                 drop(running);
-                let closed = asked.elapsed();
                 let Ok((_, again)) = open() else {
-                    tell("does not open again");
                     break;
                 };
-                tell(&format!(
-                    "closed after {closed:?}, open again after {:?}",
-                    asked.elapsed()
-                ));
-                (running, last, told) = (again, Instant::now(), 0);
+                (running, last) = (again, Instant::now());
             }
-            other => {
-                let step = last.elapsed().as_millis() / 700;
-                if step > told {
-                    told = step;
-                    let more = running
-                        .reader
-                        .acquire_next_image()
-                        .map(|got| matches!(got, AcquireResult::Image(_)));
-                    tell(&format!(
-                        "nothing for {:?} after {count} pictures: {}, next {more:?}, gone {}, started, completed, failed, ended, lost {SEEN:?}",
-                        last.elapsed(),
-                        match other {
-                            Err(problem) => format!("{problem:?}"),
-                            Ok(AcquireResult::MaxImagesAcquired) => "too many held".into(),
-                            _ => "no picture".into(),
-                        },
-                        running.is_gone.load(Ordering::Relaxed),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
+            _ => std::thread::sleep(Duration::from_millis(4)),
         }
     }
     frames.end();

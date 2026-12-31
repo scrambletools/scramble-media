@@ -38,6 +38,7 @@ fn film(front: bool, file: &Path) {
     let pictures = studio.pictures().unwrap();
     let began = Instant::now();
     let (mut seen, mut last, mut longest) = (Vec::new(), began, Duration::ZERO);
+    // Android 9's emulated camera stops at times, and is opened again.
     while began.elapsed() < Duration::from_secs(if seen.len() < 30 { 15 } else { 3 }) {
         if let Some(picture) = pictures.next() {
             longest = longest.max(last.elapsed());
@@ -55,7 +56,7 @@ fn film(front: bool, file: &Path) {
         first.width,
         first.height
     ));
-    assert!(details.has_pictures && (2.0..16.0).contains(&details.seconds) && seen.len() > 15);
+    assert!(details.has_pictures && (2.0..16.0).contains(&details.seconds) && seen.len() >= 30);
     let shades = |picture: &Picture| {
         picture
             .pixels
@@ -83,31 +84,11 @@ fn run(folder: &Path) {
     check("the camera alone", || {
         let camera = Camera::default();
         camera.start(true, 640).unwrap();
-        let picture = camera.picture().unwrap();
+        let picture = (0..15).find_map(|_| camera.picture()).unwrap();
         assert!(picture.width.max(picture.height) <= 640);
     });
-    for round in 0..24 {
-        check("only look", || {
-            let camera = Camera::default();
-            camera.start(round % 2 == 1, 640).unwrap();
-            let began = Instant::now();
-            let (mut count, mut last, mut longest) = (0, began, Duration::ZERO);
-            while began.elapsed() < Duration::from_secs(if count < 30 { 15 } else { 3 }) {
-                if camera.picture().is_some() {
-                    longest = longest.max(last.elapsed());
-                    last = Instant::now();
-                    count += 1;
-                }
-            }
-            longest = longest.max(last.elapsed());
-            say(&format!("looked at {count}, at most {longest:?} apart"));
-            assert!(count > 15);
-        });
-    }
-    for _ in 0..6 {
-        check("film the back camera", film_of(false, "back.mp4"));
-        check("film the front camera", film_of(true, "front.mp4"));
-    }
+    check("film the back camera", film_of(false, "back.mp4"));
+    check("film the front camera", film_of(true, "front.mp4"));
     check("listen", || {
         let file = folder.join("sound.m4a");
         let mut studio = Studio::default();
