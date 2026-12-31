@@ -389,7 +389,7 @@ impl Recording {
                 writing.hear(sample, time);
             }
         };
-        self.capture = Some(Capture::start(None, true, Box::new(take))?);
+        self.capture = Some(Capture::start(None, true, |_| Box::new(take))?);
         Ok(())
     }
 
@@ -429,7 +429,7 @@ impl Recording {
             recording.preview.clone(),
             file.to_path_buf(),
         );
-        let take = move |taken: Taken, time: CMTime| {
+        let take = move |hears: bool, taken: Taken, time: CMTime| {
             let mut writing = lock(&writing);
             let buffer = match taken {
                 Taken::Sound(sample) => {
@@ -447,7 +447,7 @@ impl Recording {
                     CVPixelBufferGetWidth(buffer) as u32,
                     CVPixelBufferGetHeight(buffer) as u32,
                 );
-                let made = Writing::new(&file, Some(size), true, settings.longest);
+                let made = Writing::new(&file, Some(size), hears, settings.longest);
                 let _ = started.try_send(made.is_ok());
                 *writing = made.ok();
             }
@@ -464,7 +464,7 @@ impl Recording {
         recording.capture = Some(Capture::start(
             Some((front, settings.side)),
             true,
-            Box::new(take),
+            |hears| Box::new(move |taken, time| take(hears, taken, time)),
         )?);
         if starts.recv_timeout(START_WAIT) == Ok(true) {
             Ok(recording)

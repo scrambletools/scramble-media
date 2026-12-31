@@ -1,5 +1,5 @@
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
@@ -32,7 +32,7 @@ pub enum Taken<'a> {
 pub type Take = Box<dyn FnMut(Taken, CMTime) + Send>;
 
 struct Ivars {
-    take: Arc<Mutex<Take>>,
+    take: Mutex<Option<Take>>,
     clock: Retained<AVCaptureSession>,
 }
 
@@ -65,10 +65,14 @@ define_class!(
                 let taken = picture
                     .as_ref()
                     .map_or(Taken::Sound(sample), |picture| Taken::Picture(picture));
-                self.ivars()
+                let mut take = self
+                    .ivars()
                     .take
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)(taken, time);
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(take) = &mut *take {
+                    take(taken, time);
+                }
             }
         }
     }
@@ -182,21 +186,25 @@ pub struct Capture {
     session: Retained<AVCaptureSession>,
     pictures: Option<Retained<AVCaptureVideoDataOutput>>,
     camera: Option<Retained<AVCaptureDevice>>,
-    _taker: Retained<Taker>,
-    pub hears: bool,
+    taker: Retained<Taker>,
+    hears: bool,
 }
 
 // SAFETY: a session may be started, stopped and let go of from any thread, one at a time.
 unsafe impl Send for Capture {}
 
 impl Capture {
-    /// `camera` picks a side and how long the longer side of its pictures is.
-    pub fn start(wanted: Option<(bool, u32)>, sound: bool, take: Take) -> Result<Self> {
+    /// `wanted` picks a camera and its pictures' longer side. `take` is told whether there is a microphone.
+    pub fn start(
+        wanted: Option<(bool, u32)>,
+        sound: bool,
+        take: impl FnOnce(bool) -> Take,
+    ) -> Result<Self> {
         // SAFETY: a session is put together between `beginConfiguration` and `commitConfiguration`, by one thread.
         unsafe {
             let session = AVCaptureSession::new();
             let taker = Taker::alloc().set_ivars(Ivars {
-                take: Arc::new(Mutex::new(take)),
+                take: Mutex::new(None),
                 clock: session.clone(),
             });
             let taker: Retained<Taker> = msg_send![super(taker), init];
@@ -205,7 +213,7 @@ impl Capture {
                 session,
                 pictures: None,
                 camera: None,
-                _taker: taker,
+                taker,
                 hears: false,
             };
             capture.session.beginConfiguration();
@@ -225,6 +233,13 @@ impl Capture {
             }
             capture.session.commitConfiguration();
             if !is_lacking {
+                let take = take(capture.hears);
+                *capture
+                    .taker
+                    .ivars()
+                    .take
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(take);
                 capture.session.startRunning();
             }
             if let Some(camera) = camera {
@@ -248,7 +263,7 @@ impl Capture {
             output.setAlwaysDiscardsLateVideoFrames(true);
             let taker =
                 ProtocolObject::<dyn AVCaptureVideoDataOutputSampleBufferDelegate>::from_ref(
-                    &*self._taker,
+                    &*self.taker,
                 );
             output.setSampleBufferDelegate_queue(Some(taker), Some(queue));
             if !self.session.canAddInput(&input) || !self.session.canAddOutput(&output) {
@@ -273,7 +288,7 @@ impl Capture {
             output.setAudioSettings(Some(&super::studio::plain_sound()));
             let taker =
                 ProtocolObject::<dyn AVCaptureAudioDataOutputSampleBufferDelegate>::from_ref(
-                    &*self._taker,
+                    &*self.taker,
                 );
             output.setSampleBufferDelegate_queue(Some(taker), Some(queue));
             if !self.session.canAddInput(&input) || !self.session.canAddOutput(&output) {
@@ -317,7 +332,24 @@ impl Drop for Capture {
     fn drop(&mut self) {
         // SAFETY: stopping one that doesn't run does nothing.
         unsafe { self.session.stopRunning() };
+        #[cfg(target_os = "ios")]
+        if self.hears {
+            let_others_play();
+        }
     }
+}
+
+/// The microphone has silenced other apps, which wait to be told that it's over.
+#[cfg(target_os = "ios")]
+fn let_others_play() {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionSetActiveOptions};
+    // SAFETY: the session is always there.
+    let _ = unsafe {
+        AVAudioSession::sharedInstance().setActive_withOptions_error(
+            false,
+            AVAudioSessionSetActiveOptions::NotifyOthersOnDeactivation,
+        )
+    };
 }
 
 /// Picks the camera's pictures. It has to be locked.
@@ -361,7 +393,7 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
             let _ = given.try_send(picture);
         }
     };
-    let capture = match Capture::start(Some((front, side)), false, Box::new(take)) {
+    let capture = match Capture::start(Some((front, side)), false, |_| Box::new(take)) {
         Ok(capture) => capture,
         Err(problem) => {
             let _ = started.send(Err(problem));
