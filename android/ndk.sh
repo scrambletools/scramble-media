@@ -1,5 +1,5 @@
 # Sourced after `abi` is set; NDK r28 or later, for 16 KB pages.
-api=30
+api=28
 case $abi in
     arm64-v8a) target=aarch64-linux-android; arch=aarch64 ;;
     x86_64) target=x86_64-linux-android; arch=x86_64 ;;
