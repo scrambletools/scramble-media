@@ -123,6 +123,16 @@ pub(crate) fn cameras() -> Vec<Camera> {
     cameras
 }
 
+/// Whether the camera faces the person who holds the phone.
+pub fn is_front(camera: &Camera) -> bool {
+    camera
+        .id
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| placed().get(index)?.facing)
+        == Some(FACING_FRONT)
+}
+
 static DISPLAY: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_display_rotation(quarters: u8) {
