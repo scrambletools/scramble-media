@@ -70,18 +70,10 @@ fn film(front: bool, file: &Path) {
         shades(first) / first.pixels.len() as u64 > 70,
         "the camera sees nothing"
     );
-    studio
-        .draw(
-            (last.width, last.height),
-            false,
-            &file.with_extension("seen.mp4"),
-        )
-        .unwrap();
-    for _ in 0..40 {
-        studio.add(last.clone()).unwrap();
-        std::thread::sleep(Duration::from_millis(33));
-    }
-    studio.finish().unwrap();
+    let colors = last.pixels.as_chunks::<4>().0.iter();
+    let mut plain = format!("P6 {} {} 255\n", last.width, last.height).into_bytes();
+    plain.extend(colors.flat_map(|pixel| &pixel[..3]));
+    std::fs::write(file.with_extension("ppm"), plain).unwrap();
 }
 
 /// `clips/android/test.sh` does what is asked for here.
