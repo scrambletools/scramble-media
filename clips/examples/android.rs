@@ -183,6 +183,26 @@ fn run(folder: &Path) {
         let details = clip_details(&file.to_string_lossy()).unwrap();
         assert!((1.7..2.5).contains(&details.seconds), "{details:?}");
     });
+    check("a late last picture doesn't make a video longer", || {
+        let file = folder.join("late.mp4");
+        let mut studio = Studio::default();
+        studio.draw((640, 480), false, &file).unwrap();
+        for shade in [40, 200] {
+            studio
+                .add(Picture {
+                    width: 640,
+                    height: 480,
+                    pixels: [shade, 90, 200, 255].repeat(640 * 480),
+                })
+                .unwrap();
+            if shade == 40 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        studio.finish().unwrap();
+        let details = clip_details(&file.to_string_lossy()).unwrap();
+        assert!((1.9..2.5).contains(&details.seconds), "{details:?}");
+    });
     check("draw with sound", || {
         let file = folder.join("drawn.mp4");
         let mut studio = Studio::new(Settings {

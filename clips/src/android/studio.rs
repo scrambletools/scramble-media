@@ -28,7 +28,6 @@ const REOPEN_WAIT: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_secs(8);
 const CONFIG: u32 = 2;
 const END: u32 = 4;
-const FRAME: i64 = SECOND / 30;
 const FINISH_WAIT: Duration = Duration::from_secs(10);
 
 pub fn details(clip: &str) -> Result<crate::Details> {
@@ -288,14 +287,13 @@ impl<'a> Painter<'a> {
     }
 
     fn finish(mut self) -> Result<()> {
-        // Android 9 shows the last picture only for as long as the one before, so it comes again at the end.
+        // Android 9 shows the last picture only for as long as the one before, so it comes again halfway to the end.
         if let Some((placing, shape, last)) = self.last {
             let end = self.shared.end();
             let end = self.shared.with(|film| film.end(end)).unwrap_or(end);
-            for time in [end - 2 * FRAME, end - FRAME] {
-                if time > last {
-                    self.show(placing, shape, time)?;
-                }
+            let halfway = last + (end - last) / 2;
+            if halfway > last {
+                self.show(placing, shape, halfway)?;
             }
         }
         self.codec
