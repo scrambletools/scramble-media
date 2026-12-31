@@ -100,6 +100,8 @@ const FACING_BACK: u8 = 1;
 const PERMISSION_DENIED: c_int = -10013;
 const FOR_RECORDING: c_int = 3;
 const YUV_420_888: i32 = 0x23;
+/// A camera that gives nothing for so long is opened again.
+const STALL: Duration = Duration::from_secs(3);
 
 struct Placed {
     id: CString,
@@ -371,7 +373,7 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         let running = Running::start(manager, &camera, side)?;
         Ok((camera, running))
     };
-    let (camera, running) = match open() {
+    let (camera, mut running) = match open() {
         Ok(open) => open,
         Err(problem) => {
             let _ = started.send(Err(problem));
@@ -386,16 +388,25 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         _ => 0,
     };
     let (mut turned, mut looked) = (quarters(), Instant::now());
+    let mut last = Instant::now();
     while !frames.has_ended() && !running.is_gone.load(Ordering::Relaxed) {
         if looked.elapsed() > Duration::from_millis(500) {
             (turned, looked) = (quarters(), Instant::now());
         }
         match running.reader.acquire_latest_image() {
             Ok(AcquireResult::Image(image)) => {
+                last = Instant::now();
                 let mirrored = camera.facing == Some(FACING_FRONT);
                 if let Some(picture) = picture(&image, turned % 4, mirrored) {
                     frames.give(shrunk(picture, side));
                 }
+            }
+            _ if last.elapsed() > STALL => {
+                drop(running);
+                let Ok((_, again)) = open() else {
+                    break;
+                };
+                (running, last) = (again, Instant::now());
             }
             _ => std::thread::sleep(Duration::from_millis(4)),
         }

@@ -6,7 +6,7 @@ mod shared;
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scramble_media_clips::{Camera, Picture, Settings, Studio, android, camera_size, clip_details};
 
@@ -36,23 +36,27 @@ fn film(front: bool, file: &Path) {
     let mut studio = Studio::default();
     studio.film(front, file).unwrap();
     let pictures = studio.pictures().unwrap();
-    let began = std::time::Instant::now();
-    let seen: Vec<Picture> = std::iter::from_fn(|| {
-        pictures
-            .next()
-            .filter(|_| began.elapsed() < Duration::from_secs(3))
-    })
-    .collect();
+    let began = Instant::now();
+    let (mut seen, mut last, mut longest) = (Vec::new(), began, Duration::ZERO);
+    // Android 9's emulated camera stops at times, and is opened again.
+    while began.elapsed() < Duration::from_secs(if seen.len() < 30 { 15 } else { 3 }) {
+        if let Some(picture) = pictures.next() {
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            seen.push(picture);
+        }
+    }
+    longest = longest.max(last.elapsed());
     studio.finish().unwrap();
     let first = seen.first().unwrap();
     let details = clip_details(&file.to_string_lossy()).unwrap();
     say(&format!(
-        "{} pictures of {}x{}, {details:?}",
+        "{} pictures of {}x{}, at most {longest:?} apart, {details:?}",
         seen.len(),
         first.width,
         first.height
     ));
-    assert!(details.has_pictures && (2.0..5.0).contains(&details.seconds) && seen.len() > 15);
+    assert!(details.has_pictures && (2.0..16.0).contains(&details.seconds) && seen.len() >= 30);
     let shades = |picture: &Picture| {
         picture
             .pixels
@@ -131,7 +135,7 @@ fn run(folder: &Path) {
         assert!(!file.exists());
     });
     check("play from an address", || {
-        let address = "https://raw.githubusercontent.com/scrambletools/scramble-media/media-view/view/tests/bars.mp4";
+        let address = "https://raw.githubusercontent.com/scrambletools/scramble-media/main/view/tests/bars.mp4";
         let details = clip_details(address).unwrap();
         assert!(details.has_pictures && details.bytes == 0, "{details:?}");
         let mut studio = Studio::default();
