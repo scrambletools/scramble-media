@@ -3,14 +3,24 @@
 
 mod frames;
 mod studio;
+#[cfg_attr(target_os = "android", path = "android/mod.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 #[cfg_attr(windows, path = "windows/mod.rs")]
-#[cfg_attr(not(any(target_os = "linux", windows)), path = "none.rs")]
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "linux", windows)),
+    path = "none.rs"
+)]
 mod system;
+#[cfg(any(target_os = "android", test))]
+mod yuv;
 
 use std::fmt;
 use std::time::Duration;
 
+#[cfg(target_os = "android")]
+pub mod android {
+    pub use crate::system::set_java;
+}
 pub use frames::Camera;
 pub(crate) use frames::{Frames, fitted};
 pub use studio::{Pictures, Studio, clip_details, join_clips, video_fits};
