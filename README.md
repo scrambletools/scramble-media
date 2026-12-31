@@ -40,6 +40,15 @@ set `LIBCLANG_PATH` to LLVM's `bin` folder, unpack a shared FFmpeg build
 (such as [BtbN's](https://github.com/BtbN/FFmpeg-Builds/releases)) and
 set `FFMPEG_DIR` to it, with its `bin` folder on the `PATH`.
 
+For Android, `android/ffmpeg.sh arm64-v8a <folder>` (or `x86_64`) builds an
+LGPL FFmpeg with OpenSSL and dav1d, and puts their licenses beside it. It
+needs `ANDROID_NDK_HOME`, meson, ninja and pkg-config. Set `FFMPEG_DIR` to
+the folder and build with scramble-ui's `android/cargo.sh`, then ship the
+libraries in the folder's `lib` with the app. Call `android::set_java`
+before anything else here;
+[scramble-ui's guide](https://github.com/scrambletools/scramble-ui/blob/main/docs/ANDROID.md)
+says how.
+
 ASS subtitles are drawn by libass when the system has it; the crate
 loads it as it runs, so building needs nothing more. OpenH264 is loaded
 the same way, from a path the app gives: Cisco's own build, which the

@@ -1,0 +1,64 @@
+name: Android
+
+on:
+  push:
+    branches: [main, android-support]
+    paths: ["android/**", "src/**", "Cargo.toml", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: x86_64
+            target: x86_64-linux-android
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: scrambletools/scramble-ui
+          ref: android-support
+          path: scramble-ui
+          sparse-checkout: android
+      - name: NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >>"$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev meson ninja-build
+          echo "FFMPEG_DIR=$HOME/ffmpeg/${{ matrix.abi }}" >>"$GITHUB_ENV"
+      - id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-${{ matrix.abi }}-${{ hashFiles('android/*.sh') }}
+      - if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: android/ffmpeg.sh ${{ matrix.abi }} "$FFMPEG_DIR"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.abi }}
+      - name: Build and link
+        run: scramble-ui/android/cargo.sh ${{ matrix.abi }} build --release --locked --example play
+      - name: Pages of 16 KB
+        run: |
+          readelf=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          for library in "$FFMPEG_DIR"/lib/*.so; do
+            "$readelf" -lW "$library" | awk '/LOAD/ && $NF != "0x4000" { exit 1 }' || { echo "$library"; exit 1; }
+          done
