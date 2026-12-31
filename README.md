@@ -39,6 +39,25 @@ back.
 `cargo run --release -p scramble-media-view --example video -- <file>` tries
 it.
 
+## Recording clips
+
+`scramble-media-clips`, in `clips`, records the camera, the microphone or an
+app's own pictures into a short MP4 or M4A file, joins clips without coding
+them again, and plays them. It uses the system's own codecs and none of the
+FFmpeg libraries, so an app can take it alone. On Linux it runs the `ffmpeg`
+program the person has installed.
+
+```rust
+let mut studio = Studio::new(Settings { longest: Some(Duration::from_secs(60)), ..Settings::default() });
+studio.film(true, &file)?;
+let pictures = studio.pictures();
+studio.finish()?;
+```
+
+`draw` and `add` record pictures an app makes itself, of a size that
+`video_fits` allows. The app asks for the camera and the microphone first,
+and declares them where its system wants that.
+
 ## Building
 
 It builds with Rust 1.95 or newer and FFmpeg's development files.
