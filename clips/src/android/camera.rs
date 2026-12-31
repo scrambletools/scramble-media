@@ -359,6 +359,16 @@ fn picture(image: &Image, quarters: u8, mirrored: bool) -> Option<Picture> {
     yuv.upright(quarters, mirrored)
 }
 
+fn tell(text: &str) {
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(level: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+    let text = CString::new(text).unwrap_or_default();
+    // SAFETY: both texts end with a zero.
+    unsafe { __android_log_write(4, c"clips".as_ptr(), text.as_ptr()) };
+}
+
 /// The front camera's pictures show what a mirror would.
 pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>) {
     if !java::allowed("CAMERA") {
@@ -386,18 +396,46 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         _ => 0,
     };
     let (mut turned, mut looked) = (quarters(), Instant::now());
+    let (mut last, mut count) = (Instant::now(), 0);
     while !frames.has_ended() && !running.is_gone.load(Ordering::Relaxed) {
         if looked.elapsed() > Duration::from_millis(500) {
+            let asked = Instant::now();
             (turned, looked) = (quarters(), Instant::now());
+            if asked.elapsed() > Duration::from_millis(60) {
+                tell(&format!("the screen's turn took {:?}", asked.elapsed()));
+            }
         }
         match running.reader.acquire_latest_image() {
             Ok(AcquireResult::Image(image)) => {
+                count += 1;
+                if last.elapsed() > Duration::from_millis(250) || count < 8 {
+                    tell(&format!(
+                        "picture {count} after {:?}, stamped {:?}",
+                        last.elapsed(),
+                        image.timestamp().ok()
+                    ));
+                }
+                last = Instant::now();
                 let mirrored = camera.facing == Some(FACING_FRONT);
                 if let Some(picture) = picture(&image, turned % 4, mirrored) {
                     frames.give(shrunk(picture, side));
                 }
             }
-            _ => std::thread::sleep(Duration::from_millis(4)),
+            other => {
+                if last.elapsed() > Duration::from_millis(600)
+                    && last.elapsed() < Duration::from_millis(608)
+                {
+                    tell(&format!(
+                        "nothing for {:?}: {}",
+                        last.elapsed(),
+                        match other {
+                            Err(problem) => format!("{problem:?}"),
+                            _ => "no picture".into(),
+                        }
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
         }
     }
     frames.end();

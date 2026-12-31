@@ -14,14 +14,11 @@ mkdir -p "$ANDROID_AVD_HOME"
 
 printf 'y\n%.0s' {1..50} | "$bin/sdkmanager" --install emulator platform-tools "$image" >/dev/null
 echo no | "$bin/avdmanager" create avd --force --name clips --package "$image" --device pixel_7
-cameras="-camera-back emulated -camera-front emulated"
-case $TRY in
-1 | 2) extra="-gpu swiftshader_indirect $cameras" ;;
-3) extra="-gpu swiftshader_indirect -camera-back virtualscene -camera-front emulated" ;;
-4) extra="-gpu swiftshader_indirect $cameras -feature -YUVCache,-YUV420888toNV21" ;;
-esac
-echo "try $TRY: $extra"
-"$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim $extra -verbose >"$out/emulator.txt" 2>&1 &
+# With these the emulator ends as soon as Android 9 gives it a camera's picture.
+features=()
+[ "${ANDROID_API:-35}" -ge 29 ] || features=(-feature -YUVCache,-YUV420888toNV21)
+"$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
+    -camera-back emulated -camera-front emulated "${features[@]}" >"$out/emulator.txt" 2>&1 &
 emulator=$!
 trap 'kill "$emulator" ${log:+"$log"} 2>/dev/null || true' EXIT
 ADB_WAIT=300 "$adb" wait-for-device
@@ -35,21 +32,6 @@ for permission in CAMERA RECORD_AUDIO; do
     "$adb" shell pm grant "$app" "android.permission.$permission"
 done
 "$adb" logcat -c || true
-last() { echo "== the emulator"; grep -avE "^emulator: (argv|config)|hw\\." "$out/emulator.txt" | tail -n 45 | cut -c1-300; }
-if [ "$TRY" = 2 ]; then
-    "$adb" shell pm list packages | grep -i camera || true
-    for package in com.android.camera2 com.google.android.GoogleCamera; do
-        for permission in CAMERA RECORD_AUDIO ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION READ_EXTERNAL_STORAGE WRITE_EXTERNAL_STORAGE; do
-            "$adb" shell pm grant "$package" "android.permission.$permission" 2>/dev/null || true
-        done
-    done
-    "$adb" shell am start -W -a android.media.action.STILL_IMAGE_CAMERA || true
-    for _ in $(seq 20); do kill -0 "$emulator" 2>/dev/null || break; sleep 2; done
-    if kill -0 "$emulator" 2>/dev/null; then echo "the emulator goes on with the phone's own camera app"; else echo "the emulator ended with the phone's own camera app"; fi
-    timeout 20 "$adb" shell dumpsys media.camera | head -30 || true
-    last
-    exit 0
-fi
 ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
 log=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
@@ -66,7 +48,6 @@ for _ in $(seq 120); do
     sleep 2
 done
 said
-said | grep -qx done || { last; grep -aE "amera|DEBUG  " "$out/log.txt" | tail -n 40 | cut -c1-200; }
 for name in back front drawn; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
     echo "== $name.mp4"

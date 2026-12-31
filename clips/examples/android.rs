@@ -6,7 +6,7 @@ mod shared;
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scramble_media_clips::{Camera, Picture, Settings, Studio, android, camera_size, clip_details};
 
@@ -36,18 +36,21 @@ fn film(front: bool, file: &Path) {
     let mut studio = Studio::default();
     studio.film(front, file).unwrap();
     let pictures = studio.pictures().unwrap();
-    let began = std::time::Instant::now();
-    let seen: Vec<Picture> = std::iter::from_fn(|| {
-        pictures
-            .next()
-            .filter(|_| began.elapsed() < Duration::from_secs(3))
-    })
-    .collect();
+    let began = Instant::now();
+    let (mut seen, mut last, mut longest) = (Vec::new(), began, Duration::ZERO);
+    while began.elapsed() < Duration::from_secs(3) {
+        if let Some(picture) = pictures.next() {
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+            seen.push(picture);
+        }
+    }
+    longest = longest.max(last.elapsed());
     studio.finish().unwrap();
     let first = seen.first().unwrap();
     let details = clip_details(&file.to_string_lossy()).unwrap();
     say(&format!(
-        "{} pictures of {}x{}, {details:?}",
+        "{} pictures of {}x{}, at most {longest:?} apart, {details:?}",
         seen.len(),
         first.width,
         first.height
@@ -83,8 +86,10 @@ fn run(folder: &Path) {
         let picture = camera.picture().unwrap();
         assert!(picture.width.max(picture.height) <= 640);
     });
-    check("film the back camera", film_of(false, "back.mp4"));
-    check("film the front camera", film_of(true, "front.mp4"));
+    for _ in 0..8 {
+        check("film the back camera", film_of(false, "back.mp4"));
+        check("film the front camera", film_of(true, "front.mp4"));
+    }
     check("listen", || {
         let file = folder.join("sound.m4a");
         let mut studio = Studio::default();
@@ -131,7 +136,7 @@ fn run(folder: &Path) {
         assert!(!file.exists());
     });
     check("play from an address", || {
-        let address = "https://raw.githubusercontent.com/scrambletools/scramble-media/media-view/view/tests/bars.mp4";
+        let address = "https://raw.githubusercontent.com/scrambletools/scramble-media/main/view/tests/bars.mp4";
         let details = clip_details(address).unwrap();
         assert!(details.has_pictures && details.bytes == 0, "{details:?}");
         let mut studio = Studio::default();

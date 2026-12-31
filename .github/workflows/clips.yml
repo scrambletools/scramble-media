@@ -2,7 +2,7 @@ name: Clips
 
 on:
   push:
-    branches: [main, clips-nine]
+    branches: [main, clips, clips-nine]
     paths: ["clips/**", "Cargo.toml", ".github/workflows/clips.yml"]
   workflow_dispatch:
 
@@ -50,7 +50,6 @@ jobs:
         try: [1, 2, 3, 4]
     env:
       ANDROID_API: ${{ matrix.api }}
-      TRY: ${{ matrix.try }}
       ADB: ${{ github.workspace }}/scramble-ui/android/adb.sh
     steps:
       - uses: actions/checkout@v4
