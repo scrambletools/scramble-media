@@ -14,8 +14,15 @@ mkdir -p "$ANDROID_AVD_HOME"
 
 printf 'y\n%.0s' {1..50} | "$bin/sdkmanager" --install emulator platform-tools "$image" >/dev/null
 echo no | "$bin/avdmanager" create avd --force --name clips --package "$image" --device pixel_7
-"$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
-    -camera-back emulated -camera-front emulated >"$out/emulator.txt" 2>&1 &
+cameras="-camera-back emulated -camera-front emulated"
+case $TRY in
+1 | 2) extra="-gpu swiftshader_indirect $cameras" ;;
+3 | 4) extra="-gpu swiftshader_indirect $cameras -no-audio" ;;
+5) extra="-gpu guest $cameras" ;;
+6) extra="-gpu swiftshader_indirect -camera-back none -camera-front none" ;;
+esac
+echo "try $TRY: $extra"
+"$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim $extra -verbose >"$out/emulator.txt" 2>&1 &
 emulator=$!
 trap 'kill "$emulator" ${log:+"$log"} 2>/dev/null || true' EXIT
 ADB_WAIT=300 "$adb" wait-for-device
