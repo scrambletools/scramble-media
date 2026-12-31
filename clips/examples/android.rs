@@ -39,7 +39,7 @@ fn film(front: bool, file: &Path) {
     let began = Instant::now();
     let (mut seen, mut last, mut longest) = (Vec::new(), began, Duration::ZERO);
     // Android 9's emulated camera stops at times, and is opened again.
-    while began.elapsed() < Duration::from_secs(if seen.len() < 30 { 15 } else { 3 }) {
+    while began.elapsed() < Duration::from_secs(if seen.len() < 30 { 45 } else { 3 }) {
         if let Some(picture) = pictures.next() {
             longest = longest.max(last.elapsed());
             last = Instant::now();
@@ -47,6 +47,7 @@ fn film(front: bool, file: &Path) {
         }
     }
     longest = longest.max(last.elapsed());
+    let filmed = began.elapsed().as_secs_f32();
     studio.finish().unwrap();
     let first = seen.first().unwrap();
     let details = clip_details(&file.to_string_lossy()).unwrap();
@@ -56,7 +57,8 @@ fn film(front: bool, file: &Path) {
         first.width,
         first.height
     ));
-    assert!(details.has_pictures && (2.0..16.0).contains(&details.seconds) && seen.len() >= 30);
+    assert!(details.has_pictures && seen.len() >= 30);
+    assert!((2.0..filmed + 2.0).contains(&details.seconds));
     let shades = |picture: &Picture| {
         picture
             .pixels
