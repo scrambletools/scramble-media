@@ -272,6 +272,11 @@ impl Encoder {
         if queued != 0 {
             return Err(format!("it did not take a picture: {queued}"));
         }
+        if filled == 0 {
+            return Err(format!(
+                "its room of {room} bytes is too small for a picture"
+            ));
+        }
         self.waiting += 1;
         self.take(CODED_WAIT, coded)?;
         Ok(true)

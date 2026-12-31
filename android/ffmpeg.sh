@@ -10,9 +10,12 @@ dav1d=1.6.0
 dav1d_sha256=5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061
 opus=1.6.1
 opus_commit=22244de5a79bd1d6d623c32e72bf1954b56235be
-usage="usage: ffmpeg.sh arm64-v8a|x86_64 PREFIX"
+# Calls code their sound with libopus, which other apps can do without.
+usage="usage: ffmpeg.sh arm64-v8a|x86_64 PREFIX [opus]"
 abi=${1:?$usage}
 prefix=${2:?$usage}
+with=${3:-}
+[ -z "$with" ] || [ "$with" = opus ] || { echo "$usage" >&2; exit 2; }
 . "$(dirname "$0")/ndk.sh"
 
 mkdir -p "$prefix"
@@ -35,9 +38,6 @@ fetch "dav1d-$dav1d.tar.bz2" "$dav1d_sha256" \
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git init -q "$work/opus"
-git -C "$work/opus" fetch -q --depth 1 https://github.com/xiph/opus "$opus_commit"
-git -C "$work/opus" checkout -q FETCH_HEAD
 tar -xf "$prefix/ffmpeg-$version.tar.xz" -C "$work"
 tar -xf "$prefix/openssl-$openssl.tar.gz" -C "$work"
 tar -xf "$prefix/dav1d-$dav1d.tar.bz2" -C "$work"
@@ -72,14 +72,6 @@ meson setup build --cross-file "$work/cross.txt" --prefix "$work/dav1d" --libdir
     -Denable_tests=false "-Denable_asm=$assembly" >/dev/null
 ninja -C build install >/dev/null
 
-cmake -S "$work/opus" -B "$work/opus-build" -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" \
-    "-DANDROID_ABI=$abi" "-DANDROID_PLATFORM=$api" "-DOPUS_PACKAGE_VERSION=$opus" \
-    -DCMAKE_INSTALL_PREFIX="$work/opus-installed" -DCMAKE_INSTALL_LIBDIR=lib \
-    -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
-cmake --build "$work/opus-build" -j "$(nproc)" >/dev/null
-cmake --install "$work/opus-build" >/dev/null
-
 cd "$work/ffmpeg-$version"
 
 options=(
@@ -91,13 +83,27 @@ options=(
     --enable-shared
     --enable-jni
     --enable-libdav1d
-    --enable-libopus
     --enable-mediacodec
     --enable-openssl
     --enable-pthreads
     --enable-zlib
 )
 if [ "$arch" = x86_64 ]; then options+=(--disable-x86asm); fi
+if [ "$with" = opus ]; then
+    git init -q "$work/opus"
+    git -C "$work/opus" fetch -q --depth 1 https://github.com/xiph/opus "$opus_commit"
+    git -C "$work/opus" checkout -q FETCH_HEAD
+    cmake -S "$work/opus" -B "$work/opus-build" -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" \
+        "-DANDROID_ABI=$abi" "-DANDROID_PLATFORM=$api" "-DOPUS_PACKAGE_VERSION=$opus" \
+        -DCMAKE_INSTALL_PREFIX="$work/opus-installed" -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+    cmake --build "$work/opus-build" -j "$(nproc)" >/dev/null
+    cmake --install "$work/opus-build" >/dev/null
+    mkdir -p "$prefix/licenses"
+    cp "$work/opus/COPYING" "$prefix/licenses/Opus.txt"
+    options+=(--enable-libopus)
+fi
 PKG_CONFIG_LIBDIR="$work/openssl/lib/pkgconfig:$work/dav1d/lib/pkgconfig:$work/opus-installed/lib/pkgconfig" ./configure --prefix="$prefix" \
     --pkg-config=pkg-config --pkg-config-flags=--static \
     --enable-cross-compile --target-os=android --arch="$arch" \
@@ -113,5 +119,4 @@ cp COPYING.LGPLv2.1 LICENSE.md "$prefix/licenses/"
 cp "$work/openssl-$openssl/LICENSE.txt" "$prefix/licenses/OpenSSL.txt"
 cp "$work/dav1d-$dav1d/COPYING" "$prefix/licenses/dav1d.txt"
 printf '%s\n' "${options[@]}" >"$prefix/options.txt"
-cp "$work/opus/COPYING" "$prefix/licenses/Opus.txt"
 echo "$version" >"$prefix/version.txt"
