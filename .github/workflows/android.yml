@@ -55,7 +55,7 @@ jobs:
         with:
           key: ${{ matrix.abi }}
       - name: Build and link
-        run: scramble-ui/android/cargo.sh ${{ matrix.abi }} build --release --locked --example play
+        run: scramble-ui/android/cargo.sh ${{ matrix.abi }} build --release --example play
       - name: Pages of 16 KB
         run: |
           readelf=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
