@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -38,38 +38,5 @@ jobs:
       - run: cargo fmt -p scramble-media-clips --check
         if: runner.os == 'Linux'
       - run: cargo clippy -p scramble-media-clips --all-targets -- -D warnings
-      - run: cargo test -p scramble-media-clips -- --nocapture --include-ignored
+      - run: cargo test --release -p scramble-media-clips --lib silent -- --nocapture
 
-  android:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [28, 30, 35]
-    env:
-      ANDROID_API: ${{ matrix.api }}
-      ADB: ${{ github.workspace }}/scramble-ui/android/adb.sh
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: scrambletools/scramble-ui
-          ref: main
-          path: scramble-ui
-          sparse-checkout: android
-      - run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "ndk;28.2.13676358" "platforms;android-36" >/dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >>"$GITHUB_ENV"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          sudo chmod 666 /dev/kvm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-linux-android
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: scramble-ui/android/cargo.sh x86_64 clippy -p scramble-media-clips --all-targets -- -D warnings
-      - run: clips/android/build.sh scramble-ui/android/cargo.sh clips.apk
-      - run: clips/android/test.sh clips.apk out

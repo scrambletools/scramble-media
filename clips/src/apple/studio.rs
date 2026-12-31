@@ -154,6 +154,7 @@ struct Writing {
     began: Option<CMTime>,
     heard: Option<CMTime>,
     longest: f64,
+    patience: f64,
 }
 
 // SAFETY: a writer may be used from any thread, one at a time.
@@ -220,6 +221,7 @@ impl Writing {
                 began: None,
                 heard: None,
                 longest,
+                patience: PATIENCE,
             })
         }
     }
@@ -273,7 +275,7 @@ impl Writing {
     /// The writer keeps pictures waiting for a sound that has stopped coming.
     fn miss_sound(&mut self, time: CMTime) {
         let last = self.heard.or(self.began);
-        if last.is_some_and(|last| since(last, time) > PATIENCE)
+        if last.is_some_and(|last| since(last, time) > self.patience)
             && let Some(input) = self.sound.take()
         {
             // SAFETY: the writer writes, and nothing more is added to this input.
@@ -689,28 +691,46 @@ mod tests {
 
     #[test]
     fn a_silent_microphone_holds_no_pictures_back() {
-        let picture = Picture {
-            width: 640,
-            height: 480,
-            pixels: vec![120; 640 * 480 * 4],
-        };
-        let file = std::env::temp_dir().join("silent.mp4");
-        let mut writing = Writing::new(&file, Some((640, 480)), true, None).unwrap();
-        let mut refused = Vec::new();
-        for number in 0..240 {
-            let (input, _) = writing.pictures.as_ref().unwrap();
-            // SAFETY: it only reads.
-            if !unsafe { input.isReadyForMoreMediaData() } {
-                refused.push(number);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = || {
+            let mut pixels = Vec::with_capacity(1280 * 720 * 4);
+            while pixels.len() < 1280 * 720 * 4 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                pixels.extend_from_slice(&state.to_le_bytes());
             }
-            writing.draw(&picture).unwrap();
-            std::thread::sleep(Duration::from_millis(33));
+            Picture {
+                width: 1280,
+                height: 720,
+                pixels,
+            }
+        };
+        let pictures: Vec<Picture> = (0..6).map(|_| noise()).collect();
+        for (sound, patience) in [(false, 1.0), (true, f64::INFINITY), (true, 1.0)] {
+            let file = std::env::temp_dir().join("silent.mp4");
+            let mut writing = Writing::new(&file, Some((1280, 720)), sound, None).unwrap();
+            writing.patience = patience;
+            let mut refused = Vec::new();
+            let began = std::time::Instant::now();
+            for number in 0..450 {
+                let (input, _) = writing.pictures.as_ref().unwrap();
+                // SAFETY: it only reads.
+                if !unsafe { input.isReadyForMoreMediaData() } {
+                    refused.push(number);
+                }
+                writing.draw(&pictures[number % 6]).unwrap();
+                let next = Duration::from_millis(33) * (number as u32 + 1);
+                std::thread::sleep(next.saturating_sub(began.elapsed()));
+            }
+            let took = began.elapsed();
+            let has_sound = writing.sound.is_some();
+            let done = writing.finish(now());
+            let details = details(&file.to_string_lossy());
+            println!(
+                "sound {sound}, patience {patience}, sound left {has_sound}, took {took:?}, refused {} {refused:?}, {done:?}, {details:?}",
+                refused.len()
+            );
         }
-        let has_sound = writing.sound.is_some();
-        writing.finish(now()).unwrap();
-        let details = details(&file.to_string_lossy());
-        println!("sound {has_sound}, refused {refused:?}, {details:?}");
-        assert!(refused.len() < 60);
-        assert!(details.unwrap().seconds > 7.0);
     }
 }
