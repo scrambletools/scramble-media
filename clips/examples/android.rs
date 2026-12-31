@@ -84,7 +84,7 @@ fn run(folder: &Path) {
     check("the camera alone", || {
         let camera = Camera::default();
         camera.start(true, 640).unwrap();
-        let picture = camera.picture().unwrap();
+        let picture = (0..15).find_map(|_| camera.picture()).unwrap();
         assert!(picture.width.max(picture.height) <= 640);
     });
     check("film the back camera", film_of(false, "back.mp4"));
