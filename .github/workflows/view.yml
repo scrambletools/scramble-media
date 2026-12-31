@@ -1,0 +1,55 @@
+name: Video widget
+
+on:
+  push:
+    branches: [main, media-view]
+    paths: ["view/**", "src/**", "Cargo.toml", ".github/workflows/view.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: view-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config libasound2-dev libpipewire-0.3-dev \
+            libavcodec-dev libavdevice-dev libavformat-dev libavutil-dev libavfilter-dev \
+            libswscale-dev libswresample-dev mesa-vulkan-drivers
+      - if: runner.os == 'macOS'
+        run: |
+          brew install ffmpeg pkgconf
+          echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >>"$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        shell: bash
+        env:
+          NAME: ffmpeg-n9.0.1-11-ge47273f4d9-win64-gpl-shared-9.0
+          HASH: 00d78694632f17a1de325c639d0acf04a6b3ab8f20ce0a2e5bedd2d5e21e3adb
+        run: |
+          curl -fsSL --retry 5 -o ffmpeg.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-08-31-13-27/$NAME.zip"
+          echo "$HASH  ffmpeg.zip" | sha256sum -c
+          7z x -bd "-o$(cygpath -w "$RUNNER_TEMP")" ffmpeg.zip >/dev/null
+          echo "FFMPEG_DIR=$RUNNER_TEMP\\$NAME" >>"$GITHUB_ENV"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >>"$GITHUB_ENV"
+          echo "$RUNNER_TEMP\\$NAME\\bin" >>"$GITHUB_PATH"
+      - run: cargo fmt -p scramble-media-view --check
+        if: runner.os == 'Linux'
+      - run: cargo clippy -p scramble-media-view --all-targets -- -D warnings
+      - run: cargo test -p scramble-media-view -- --nocapture

@@ -17,6 +17,28 @@ Rust. It plays the other side's sound through a jitter buffer.
 
 It grew up inside plaa as `plaa-media`, and its history came with it.
 
+## Showing pictures
+
+`scramble-media-view`, in `view`, is an [iced](https://iced.rs) widget that
+draws a player's pictures. Each window keeps a `Screen`, which holds how far
+the picture is zoomed in.
+
+```rust
+Video::new(&self.player, &self.screen)
+    .transform(self.edit.transform)
+    .hide_cursor(self.is_idle)
+    .on_zoom(Message::Zoomed)
+```
+
+`Message::Zoomed` hands its change to `Screen::change`. The wheel zooms with
+the command key held, and one finger or the mouse moves the zoomed picture.
+For two fingers, put it in `scramble_ui::pinch::area` and hand each step to
+`Screen::pinch`. `on_move` hears of the pointer, to bring hidden controls
+back.
+
+`cargo run --release -p scramble-media-view --example video -- <file>` tries
+it.
+
 ## Building
 
 It builds with Rust 1.95 or newer and FFmpeg's development files.

@@ -1,0 +1,25 @@
+[package]
+name = "scramble-media-view"
+description = "An iced widget that shows a scramble-media player's pictures"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scrambletools/scramble-media"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu"] }
+scramble-media = { path = ".." }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+metal = "0.32"
+
+[dev-dependencies]
+iced = { version = "0.14", default-features = false, features = ["advanced", "tokio", "wgpu", "x11", "wayland"] }
+naga = { version = "27", features = ["wgsl-in"] }
