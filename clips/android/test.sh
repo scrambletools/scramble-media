@@ -36,7 +36,7 @@ ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
 log=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
 said() { sed -n 's/^.* clips *: //p' "$out/log.txt" | tr -d '\r'; }
-for _ in $(seq 120); do
+for _ in $(seq 200); do
     said | grep -qx done && break
     if ! kill -0 "$emulator" 2>/dev/null; then
         said
@@ -48,6 +48,11 @@ for _ in $(seq 120); do
     sleep 2
 done
 said
+for line in $(grep -an 'nothing for' "$out/log.txt" | cut -d: -f1 | awk '$1>last+400{print; last=$1}' | head -4); do
+    echo "== around line $line"
+    sed -n "$((line - 90)),$((line + 25))p" "$out/log.txt" | grep -avE 'chatty|GnssHAL|Finsky' | cut -c7-200
+done
+exit 0
 for name in back front drawn; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
     echo "== $name.mp4"

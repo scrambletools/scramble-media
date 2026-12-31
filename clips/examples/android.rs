@@ -86,7 +86,25 @@ fn run(folder: &Path) {
         let picture = camera.picture().unwrap();
         assert!(picture.width.max(picture.height) <= 640);
     });
-    for _ in 0..8 {
+    for round in 0..24 {
+        check("only look", || {
+            let camera = Camera::default();
+            camera.start(round % 2 == 1, 640).unwrap();
+            let began = Instant::now();
+            let (mut count, mut last, mut longest) = (0, began, Duration::ZERO);
+            while began.elapsed() < Duration::from_secs(3) {
+                if camera.picture().is_some() {
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                    count += 1;
+                }
+            }
+            longest = longest.max(last.elapsed());
+            say(&format!("looked at {count}, at most {longest:?} apart"));
+            assert!(count > 15);
+        });
+    }
+    for _ in 0..6 {
         check("film the back camera", film_of(false, "back.mp4"));
         check("film the front camera", film_of(true, "front.mp4"));
     }

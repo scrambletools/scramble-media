@@ -430,6 +430,7 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
                         last.elapsed(),
                         match other {
                             Err(problem) => format!("{problem:?}"),
+                            Ok(AcquireResult::MaxImagesAcquired) => "too many held".into(),
                             _ => "no picture".into(),
                         }
                     ));
