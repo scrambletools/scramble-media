@@ -5,6 +5,8 @@
 
 mod cleaning;
 mod hearing;
+#[cfg(target_os = "android")]
+mod mediacodec;
 mod picture;
 mod showing;
 mod sound;

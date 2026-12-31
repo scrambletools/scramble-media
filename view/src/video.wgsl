@@ -21,6 +21,8 @@ struct Uniforms {
     subtitle_turns: u32,
     subtitle_rect: vec4<f32>,
     middle: vec2<f32>,
+    // One pixel of the widget in the picture's own axes.
+    pixel: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -177,7 +179,7 @@ fn sample_plane(plane: texture_2d<f32>, uv: vec2<f32>, pixel: vec2<f32>) -> vec4
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let pixel = abs(dpdx(in.uv)) + abs(dpdy(in.uv));
+    let pixel = uniforms.pixel;
     var encoded: vec3<f32>;
     if uniforms.plane_layout == 2u {
         encoded = sample_plane(plane0, in.uv, pixel).rgb;

@@ -6,7 +6,7 @@ use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-pub use crate::camera_android::set_display_rotation;
+pub use crate::camera_android::{is_front, set_display_rotation};
 
 unsafe extern "C" {
     fn av_jni_set_java_vm(vm: *mut c_void, log: *mut c_void) -> c_int;
