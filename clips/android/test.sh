@@ -20,7 +20,7 @@ features=()
 "$ANDROID_HOME/emulator/emulator" -avd clips -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
     -camera-back emulated -camera-front emulated "${features[@]}" >"$out/emulator.txt" 2>&1 &
 emulator=$!
-trap 'kill "$emulator" ${log:+"$log"} 2>/dev/null || true' EXIT
+trap 'kill "$emulator" ${log:+"$log"} ${hands:+"$hands"} 2>/dev/null || true' EXIT
 ADB_WAIT=300 "$adb" wait-for-device
 for _ in $(seq 150); do
     [ "$(ADB_WAIT=10 "$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
@@ -34,9 +34,35 @@ done
 "$adb" logcat -c || true
 ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
 log=$!
-"$adb" shell am start -W -n "$app/android.app.NativeActivity"
 said() { sed -n 's/^.* clips *: //p' "$out/log.txt" | tr -d '\r'; }
-for _ in $(seq 120); do
+# The number is that of setWiredDeviceConnectionState in Android 9, whose emulator has a jack.
+headset() {
+    [ "${ANDROID_API:-35}" != 28 ] ||
+        "$adb" shell su 0 service call audio 50 i32 -2147483632 i32 "$1" s16 '""' s16 headset s16 clips
+}
+help_out() {
+    local done=0 asked
+    while sleep 0.2; do
+        asked=$(said | sed -n 's/^PLEASE //p' | sed -n "$((done + 1))p")
+        [ -n "$asked" ] || continue
+        done=$((done + 1))
+        case $asked in
+        turn*)
+            "$adb" shell settings put system accelerometer_rotation 0
+            "$adb" shell settings put system user_rotation 1
+            ;;
+        stand*) "$adb" shell settings put system user_rotation 0 ;;
+        plug*) headset 1 ;;
+        pull*) headset 0 ;;
+        take*) "$adb" shell cmd media.camera set-uid-state "$app" idle ;;
+        give*) "$adb" shell cmd media.camera reset-uid-state "$app" ;;
+        esac
+    done
+}
+help_out </dev/null >"$out/help.txt" 2>&1 &
+hands=$!
+"$adb" shell am start -W -n "$app/android.app.NativeActivity"
+for _ in $(seq 240); do
     said | grep -qx done && break
     if ! kill -0 "$emulator" 2>/dev/null; then
         said
@@ -48,11 +74,19 @@ for _ in $(seq 120); do
     sleep 2
 done
 said
-for name in back front drawn; do
+if [ "${ANDROID_API:-35}" = 28 ]; then
+    grep -m 4 -i 'aaudio.*device' "$out/log.txt" || true
+fi
+for name in back front turned turned-front drawn headset taken; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
     echo "== $name.mp4"
     ffprobe -v error -show_entries stream=codec_name,width,height,duration,nb_frames,channels -of csv=p=0 "$out/$name.mp4" || true
     ffmpeg -v error -y -ss 1 -i "$out/$name.mp4" -frames:v 1 -vf scale=240:-1 "$out/$name.jpg" && base64 -w 0 "$out/$name.jpg" && echo
+done
+for name in back front turned turned-front; do
+    "$adb" exec-out run-as "$app" cat "files/$name.ppm" >"$out/$name.ppm"
+    echo "== $name.ppm"
+    ffmpeg -v error -y -i "$out/$name.ppm" -vf scale=240:-1 "$out/$name.jpg" && base64 -w 0 "$out/$name.jpg" && echo
 done
 if ! said | grep -qx done || said | grep -q '^FAIL'; then
     grep -E 'clips|DEBUG  |CameraDevice|ACodec|MPEG4Writer|AAudio' "$out/log.txt" | tail -n 150

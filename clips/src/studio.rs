@@ -56,6 +56,11 @@ impl Studio {
         self.recording()?.add(picture)
     }
 
+    /// Whether there is a recording to [`Self::finish`], even if it has ended by itself.
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
     /// The file is whole when this returns.
     pub fn finish(&mut self) -> Result<()> {
         self.recording()?;

@@ -22,27 +22,12 @@ impl Stream {
             ffi::AAudioStreamBuilder_setFormat(builder, ffi::AAUDIO_FORMAT_PCM_I16);
             let status = ffi::AAudioStreamBuilder_openStream(builder, &mut stream);
             ffi::AAudioStreamBuilder_delete(builder);
-            NonNull::new(stream).filter(|_| status == DONE).map(Self)
+            let stream = NonNull::new(stream).filter(|_| status == DONE).map(Self)?;
+            (ffi::AAudioStream_requestStart(stream.0.as_ptr()) == DONE).then_some(stream)
         }
     }
 
-    pub fn rate(&self) -> i32 {
-        // SAFETY: it's this one's own.
-        unsafe { ffi::AAudioStream_getSampleRate(self.0.as_ptr()) }
-    }
-
-    pub fn start(&self) -> Option<()> {
-        // SAFETY: it's this one's own.
-        let status = unsafe { ffi::AAudioStream_requestStart(self.0.as_ptr()) };
-        (status == DONE).then_some(())
-    }
-
-    pub fn stop(&self) {
-        // SAFETY: it's this one's own.
-        unsafe { ffi::AAudioStream_requestStop(self.0.as_ptr()) };
-    }
-
-    /// How many samples came by now, waiting a moment for them.
+    /// How many samples came by now. None once the system has ended the stream, as with a headset plugged in or out.
     pub fn read(&self, room: &mut [i16]) -> Option<usize> {
         let (into, count) = (room.as_mut_ptr().cast(), room.len() as i32);
         // SAFETY: there is room for as many samples as are asked for.
@@ -54,6 +39,9 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         // SAFETY: it's this one's own.
-        unsafe { ffi::AAudioStream_close(self.0.as_ptr()) };
+        unsafe {
+            ffi::AAudioStream_requestStop(self.0.as_ptr());
+            ffi::AAudioStream_close(self.0.as_ptr());
+        }
     }
 }

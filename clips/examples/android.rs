@@ -49,7 +49,7 @@ fn film(front: bool, file: &Path) {
     longest = longest.max(last.elapsed());
     let filmed = began.elapsed().as_secs_f32();
     studio.finish().unwrap();
-    let first = seen.first().unwrap();
+    let (first, last) = (seen.first().unwrap(), seen.last().unwrap());
     let details = clip_details(&file.to_string_lossy()).unwrap();
     say(&format!(
         "{} pictures of {}x{}, at most {longest:?} apart, {details:?}",
@@ -70,6 +70,34 @@ fn film(front: bool, file: &Path) {
         shades(first) / first.pixels.len() as u64 > 70,
         "the camera sees nothing"
     );
+    let colors = last.pixels.as_chunks::<4>().0.iter();
+    let mut plain = format!("P6 {} {} 255\n", last.width, last.height).into_bytes();
+    plain.extend(colors.flat_map(|pixel| &pixel[..3]));
+    std::fs::write(file.with_extension("ppm"), plain).unwrap();
+}
+
+/// `clips/android/test.sh` does what is asked for here.
+fn film_while(asked: &str, file: &Path) -> (f32, f32) {
+    let mut studio = Studio::default();
+    studio.film(false, file).unwrap();
+    let pictures = studio.pictures().unwrap();
+    let began = Instant::now();
+    let film = |seconds| {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            pictures.next();
+        }
+    };
+    film(3);
+    say(&format!("PLEASE {asked}"));
+    film(6);
+    let filmed = began.elapsed().as_secs_f32();
+    assert!(studio.is_recording());
+    studio.finish().unwrap();
+    assert!(!studio.is_recording());
+    let details = clip_details(&file.to_string_lossy()).unwrap();
+    say(&format!("{asked}: {details:?} in {filmed} seconds"));
+    (details.seconds, filmed)
 }
 
 fn run(folder: &Path) {
@@ -91,6 +119,35 @@ fn run(folder: &Path) {
     });
     check("film the back camera", film_of(false, "back.mp4"));
     check("film the front camera", film_of(true, "front.mp4"));
+    check("film with the screen turned", || {
+        say("PLEASE turn the screen");
+        std::thread::sleep(Duration::from_secs(4));
+        film(false, &folder.join("turned.mp4"));
+        film(true, &folder.join("turned-front.mp4"));
+        say("PLEASE stand the screen up");
+        std::thread::sleep(Duration::from_secs(4));
+    });
+    check("a headset doesn't end a recording", || {
+        let (seconds, filmed) = film_while("plug a headset in", &folder.join("headset.mp4"));
+        assert!((filmed - seconds).abs() < 1.0);
+    });
+    check("a headset doesn't end a sound", || {
+        let file = folder.join("unplugged.m4a");
+        let mut studio = Studio::default();
+        studio.listen(&file).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        say("PLEASE pull the headset out");
+        std::thread::sleep(Duration::from_secs(5));
+        studio.finish().unwrap();
+        let details = clip_details(&file.to_string_lossy()).unwrap();
+        assert!((6.0..8.0).contains(&details.seconds), "{details:?}");
+    });
+    check("a recording ends when the camera is taken away", || {
+        let (seconds, filmed) = film_while("take the camera away", &folder.join("taken.mp4"));
+        assert!(seconds > 2.0 && filmed - seconds > 3.0);
+        say("PLEASE give the camera back");
+        std::thread::sleep(Duration::from_secs(2));
+    });
     check("listen", || {
         let file = folder.join("sound.m4a");
         let mut studio = Studio::default();
@@ -106,6 +163,25 @@ fn run(folder: &Path) {
         assert!(studio.is_playing());
         std::thread::sleep(Duration::from_secs(4));
         assert!(!studio.is_playing());
+    });
+    check("the last picture stays until the end", || {
+        let file = folder.join("last.mp4");
+        let mut studio = Studio::default();
+        studio.draw((640, 480), false, &file).unwrap();
+        for shade in 0..10u8 {
+            studio
+                .add(Picture {
+                    width: 640,
+                    height: 480,
+                    pixels: [shade * 20, 90, 200, 255].repeat(640 * 480),
+                })
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        studio.finish().unwrap();
+        let details = clip_details(&file.to_string_lossy()).unwrap();
+        assert!((1.7..2.5).contains(&details.seconds), "{details:?}");
     });
     check("draw with sound", || {
         let file = folder.join("drawn.mp4");
