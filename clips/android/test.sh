@@ -7,7 +7,7 @@ out=${2:?usage: test.sh APK OUT}
 mkdir -p "$out"
 image="system-images;android-${ANDROID_API:-35};google_apis;x86_64"
 bin="$ANDROID_HOME/cmdline-tools/latest/bin"
-adb="$ANDROID_HOME/platform-tools/adb"
+adb=${ADB:-$ANDROID_HOME/platform-tools/adb}
 app=tools.scramble.clips
 export ANDROID_AVD_HOME="$HOME/.android/avd"
 mkdir -p "$ANDROID_AVD_HOME"
@@ -18,13 +18,13 @@ echo no | "$bin/avdmanager" create avd --force --name clips --package "$image" -
     -camera-back emulated -camera-front emulated >"$out/emulator.txt" 2>&1 &
 emulator=$!
 trap 'kill "$emulator" 2>/dev/null || true' EXIT
-timeout 300 "$adb" wait-for-device
+ADB_WAIT=300 "$adb" wait-for-device
 for _ in $(seq 150); do
-    [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
+    [ "$(ADB_WAIT=10 "$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
     sleep 2
 done
 sleep 10
-"$adb" install "$apk"
+ADB_WAIT=180 "$adb" install "$apk"
 for permission in CAMERA RECORD_AUDIO; do
     "$adb" shell pm grant "$app" "android.permission.$permission"
 done

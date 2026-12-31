@@ -49,6 +49,7 @@ jobs:
         api: [28, 30, 35]
     env:
       ANDROID_API: ${{ matrix.api }}
+      ADB: ${{ github.workspace }}/scramble-ui/android/adb.sh
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
