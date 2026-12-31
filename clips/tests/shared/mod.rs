@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::say;
 use scramble_media_clips::{
@@ -44,20 +44,22 @@ fn recorded(
     file: &Path,
     size: (u32, u32),
     color: [u8; 4],
-) -> Result<(), Error> {
+) -> Result<f32, Error> {
+    let start = Instant::now();
     studio.draw(size, false, file)?;
     for _ in 0..20 {
         studio.add(picture(size, color))?;
         std::thread::sleep(Duration::from_millis(33));
     }
-    studio.finish()
+    studio.finish()?;
+    Ok(start.elapsed().as_secs_f32())
 }
 
 fn pictures_become_videos_that_join() {
     let mut studio = Studio::default();
 
     let size = (640, 480);
-    recorded(&mut studio, &place("red.mp4"), size, [230, 20, 20, 255]).unwrap();
+    let took = recorded(&mut studio, &place("red.mp4"), size, [230, 20, 20, 255]).unwrap();
     recorded(&mut studio, &place("blue.mp4"), size, [20, 20, 230, 255]).unwrap();
     recorded(
         &mut studio,
@@ -68,8 +70,8 @@ fn pictures_become_videos_that_join() {
     .unwrap();
     let red = clip_details(&text(&place("red.mp4"))).unwrap();
     assert!(
-        red.has_pictures && (0.5..2.0).contains(&red.seconds),
-        "{red:?}"
+        red.has_pictures && (0.5..took + 0.2).contains(&red.seconds),
+        "{red:?} in {took} seconds"
     );
 
     join_clips(&[place("red.mp4"), place("blue.mp4")], &place("both.mp4")).unwrap();
@@ -133,7 +135,7 @@ fn writing_takes() {
         }
         let mut studio = Studio::default();
         studio.draw(size, false, &file).unwrap();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         for shade in 0..60u8 {
             studio
                 .add(picture(size, [shade * 4, 90, 200, 255]))
