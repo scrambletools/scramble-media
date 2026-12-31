@@ -48,10 +48,8 @@ for _ in $(seq 200); do
     sleep 2
 done
 said
-for line in $(grep -an 'nothing for' "$out/log.txt" | cut -d: -f1 | awk '$1>last+400{print; last=$1}' | head -4); do
-    echo "== around line $line"
-    sed -n "$((line - 90)),$((line + 25))p" "$out/log.txt" | grep -avE 'chatty|GnssHAL|Finsky' | cut -c7-200
-done
+grep -aE 'amera3|CameraDevice|CameraService|AImageReader|ACamera|BufferQueue' "$out/log.txt" | grep -avE 'chatty|TaskPersister' | cut -c7-220 | tail -150
+"$adb" shell dumpsys media.camera | head -60 || true
 exit 0
 for name in back front drawn; do
     "$adb" exec-out run-as "$app" cat "files/$name.mp4" >"$out/$name.mp4"
