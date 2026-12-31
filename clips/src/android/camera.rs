@@ -100,6 +100,7 @@ const FACING_BACK: u8 = 1;
 const PERMISSION_DENIED: c_int = -10013;
 const FOR_RECORDING: c_int = 3;
 const YUV_420_888: i32 = 0x23;
+const STALL: Duration = Duration::from_secs(3);
 
 struct Placed {
     id: CString,
@@ -428,7 +429,7 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         let running = Running::start(manager, &camera, side)?;
         Ok((camera, running))
     };
-    let (camera, running) = match open() {
+    let (camera, mut running) = match open() {
         Ok(open) => open,
         Err(problem) => {
             let _ = started.send(Err(problem));
@@ -468,6 +469,20 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
                 if let Some(picture) = picture(&image, turned % 4, mirrored) {
                     frames.give(shrunk(picture, side));
                 }
+            }
+            _ if last.elapsed() > STALL => {
+                let asked = Instant::now();
+                drop(running);
+                let closed = asked.elapsed();
+                let Ok((_, again)) = open() else {
+                    tell("does not open again");
+                    break;
+                };
+                tell(&format!(
+                    "closed after {closed:?}, open again after {:?}",
+                    asked.elapsed()
+                ));
+                (running, last, told) = (again, Instant::now(), 0);
             }
             other => {
                 let step = last.elapsed().as_millis() / 700;

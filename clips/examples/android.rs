@@ -38,7 +38,7 @@ fn film(front: bool, file: &Path) {
     let pictures = studio.pictures().unwrap();
     let began = Instant::now();
     let (mut seen, mut last, mut longest) = (Vec::new(), began, Duration::ZERO);
-    while began.elapsed() < Duration::from_secs(3) {
+    while began.elapsed() < Duration::from_secs(if seen.len() < 30 { 15 } else { 3 }) {
         if let Some(picture) = pictures.next() {
             longest = longest.max(last.elapsed());
             last = Instant::now();
@@ -55,7 +55,7 @@ fn film(front: bool, file: &Path) {
         first.width,
         first.height
     ));
-    assert!(details.has_pictures && (2.0..5.0).contains(&details.seconds) && seen.len() > 15);
+    assert!(details.has_pictures && (2.0..16.0).contains(&details.seconds) && seen.len() > 15);
     let shades = |picture: &Picture| {
         picture
             .pixels
@@ -92,7 +92,7 @@ fn run(folder: &Path) {
             camera.start(round % 2 == 1, 640).unwrap();
             let began = Instant::now();
             let (mut count, mut last, mut longest) = (0, began, Duration::ZERO);
-            while began.elapsed() < Duration::from_secs(3) {
+            while began.elapsed() < Duration::from_secs(if count < 30 { 15 } else { 3 }) {
                 if camera.picture().is_some() {
                     longest = longest.max(last.elapsed());
                     last = Instant::now();

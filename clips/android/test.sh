@@ -36,7 +36,7 @@ ADB_WAIT=900 "$adb" logcat >"$out/log.txt" 2>/dev/null &
 log=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
 said() { sed -n 's/^.* clips *: //p' "$out/log.txt" | tr -d '\r'; }
-for _ in $(seq 200); do
+for _ in $(seq 260); do
     said | grep -qx done && break
     if ! kill -0 "$emulator" 2>/dev/null; then
         said
