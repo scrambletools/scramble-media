@@ -29,6 +29,7 @@ fn uniforms(
     frame: &VideoFrame,
     transform: Transform,
     placed: Placed,
+    widget: Size,
     srgb_target: bool,
     subtitle: Option<&SubtitlePicture>,
 ) -> [u8; UNIFORMS] {
@@ -114,11 +115,25 @@ fn uniforms(
     }
     words[32] = placed.middle.0.to_bits();
     words[33] = placed.middle.1.to_bits();
+    let pixel = pixel(widget, placed, shown);
+    words[34] = pixel.0.to_bits();
+    words[35] = pixel.1.to_bits();
     let mut bytes = [0u8; UNIFORMS];
     for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *chunk = word.to_ne_bytes();
     }
     bytes
+}
+
+/// How much of the picture one pixel covers across and down it, for a widget `widget` pixels large.
+fn pixel(widget: Size, placed: Placed, shown: Transform) -> (f32, f32) {
+    let across = 1.0 / (widget.width * placed.size.0).max(1.0);
+    let down = 1.0 / (widget.height * placed.size.1).max(1.0);
+    if shown.turns.is_multiple_of(2) {
+        (across, down)
+    } else {
+        (down, across)
+    }
 }
 
 /// How much of the widget the whole picture fills.
@@ -150,8 +165,8 @@ impl shader::Primitive for Primitive {
         pipeline: &mut Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
-        _viewport: &Viewport,
+        bounds: &Rectangle,
+        viewport: &Viewport,
     ) {
         let Some(frame) = &self.frame else {
             pipeline.surfaces.remove(&self.id);
@@ -180,7 +195,14 @@ impl shader::Primitive for Primitive {
         queue.write_buffer(
             &surface.uniforms,
             0,
-            &uniforms(frame, self.transform, self.placed, srgb, subtitle),
+            &uniforms(
+                frame,
+                self.transform,
+                self.placed,
+                bounds.size() * viewport.scale_factor(),
+                srgb,
+                subtitle,
+            ),
         );
     }
 
@@ -777,6 +799,20 @@ mod tests {
         layouter.update(module.to_ctx()).expect("a layout");
         assert_eq!(layouter[uniforms].size as usize, UNIFORMS);
     }
+
+    #[test]
+    fn a_pixel_covers_as_much_of_the_picture_as_it_shows() {
+        let widget = Size::new(200.0, 100.0);
+        let placed = Placed {
+            size: (0.5, 2.0),
+            middle: (0.0, 0.0),
+        };
+        let mut shown = Transform::default();
+        assert_eq!(pixel(widget, placed, shown), (0.01, 0.005));
+        shown.turns = 3;
+        assert_eq!(pixel(widget, placed, shown), (0.005, 0.01));
+    }
+
     const SIDE: u32 = 256;
 
     /// What is drawn for `frame` in a square, as rows of RGBA.
