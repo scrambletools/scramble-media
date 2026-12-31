@@ -21,5 +21,6 @@ scramble-media = { path = ".." }
 metal = "0.32"
 
 [dev-dependencies]
+futures = "0.3"
 iced = { version = "0.14", default-features = false, features = ["advanced", "tokio", "wgpu", "x11", "wayland"] }
 naga = { version = "27", features = ["wgsl-in"] }

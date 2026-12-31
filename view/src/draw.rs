@@ -754,7 +754,7 @@ impl shader::Pipeline for Pipeline {
 mod tests {
     use super::*;
     use crate::screen::Screen;
-    use iced::futures::executor::block_on;
+    use futures::executor::block_on;
     use scramble_media::{Options, Player, Source};
 
     #[test]

@@ -2811,6 +2811,7 @@ dependencies = [
 name = "scramble-media-view"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "iced",
  "metal",
  "naga",
