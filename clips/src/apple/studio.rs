@@ -36,6 +36,8 @@ pub use super::playing::Playing;
 const START_WAIT: Duration = Duration::from_secs(15);
 const OPEN_WAIT: Duration = Duration::from_secs(20);
 const SCALE: i32 = 90_000;
+/// How many seconds pictures wait for sound.
+const PATIENCE: f64 = 1.0;
 
 fn four(name: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*name)
@@ -150,6 +152,7 @@ struct Writing {
     )>,
     sound: Option<Retained<AVAssetWriterInput>>,
     began: Option<CMTime>,
+    heard: Option<CMTime>,
     longest: f64,
 }
 
@@ -215,6 +218,7 @@ impl Writing {
                 pictures,
                 sound,
                 began: None,
+                heard: None,
                 longest,
             })
         }
@@ -251,7 +255,11 @@ impl Writing {
             if self.writer.status() != AVAssetWriterStatus::Writing {
                 return Err(self.problem());
             }
-            if self.is_full(time) || !input.isReadyForMoreMediaData() {
+            if self.is_full(time) {
+                return Ok(());
+            }
+            if !input.isReadyForMoreMediaData() {
+                self.miss_sound(time);
                 return Ok(());
             }
             if filling.appendPixelBuffer_withPresentationTime(buffer, time) {
@@ -259,6 +267,17 @@ impl Writing {
             } else {
                 Err(self.problem())
             }
+        }
+    }
+
+    /// The writer keeps pictures waiting for a sound that has stopped coming.
+    fn miss_sound(&mut self, time: CMTime) {
+        let last = self.heard.or(self.began);
+        if last.is_some_and(|last| since(last, time) > PATIENCE)
+            && let Some(input) = self.sound.take()
+        {
+            // SAFETY: the writer writes, and nothing more is added to this input.
+            unsafe { input.markAsFinished() };
         }
     }
 
@@ -295,6 +314,7 @@ impl Writing {
                 && let Some(sample) = at(sample, time)
             {
                 input.appendSampleBuffer(&sample);
+                self.heard = Some(time);
             }
         }
     }
@@ -668,33 +688,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_silent_track_holds_pictures_back() {
+    fn a_silent_microphone_holds_no_pictures_back() {
         let picture = Picture {
             width: 640,
             height: 480,
             pixels: vec![120; 640 * 480 * 4],
         };
-        for sound in [false, true] {
-            let file = std::env::temp_dir().join(format!("silent-{sound}.mp4"));
-            let mut writing = Writing::new(&file, Some((640, 480)), sound, None).unwrap();
-            let mut refused = Vec::new();
-            for number in 0..240 {
-                let ready = writing
-                    .pictures
-                    .as_ref()
-                    .is_some_and(|(input, _)| unsafe { input.isReadyForMoreMediaData() });
-                if !ready {
-                    refused.push(number);
-                }
-                writing.draw(&picture).unwrap();
-                std::thread::sleep(Duration::from_millis(33));
+        let file = std::env::temp_dir().join("silent.mp4");
+        let mut writing = Writing::new(&file, Some((640, 480)), true, None).unwrap();
+        let mut refused = Vec::new();
+        for number in 0..240 {
+            let (input, _) = writing.pictures.as_ref().unwrap();
+            // SAFETY: it only reads.
+            if !unsafe { input.isReadyForMoreMediaData() } {
+                refused.push(number);
             }
-            let done = writing.finish(now());
-            println!(
-                "sound {sound}: refused {} {refused:?}, {done:?}, {:?}",
-                refused.len(),
-                details(&file.to_string_lossy())
-            );
+            writing.draw(&picture).unwrap();
+            std::thread::sleep(Duration::from_millis(33));
         }
+        let has_sound = writing.sound.is_some();
+        writing.finish(now()).unwrap();
+        let details = details(&file.to_string_lossy());
+        println!("sound {has_sound}, refused {refused:?}, {details:?}");
+        assert!(refused.len() < 60);
+        assert!(details.unwrap().seconds > 7.0);
     }
 }

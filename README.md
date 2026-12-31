@@ -58,6 +58,11 @@ studio.finish()?;
 `video_fits` allows. The app asks for the camera and the microphone first,
 and declares them where its system wants that.
 
+`is_recording` says whether there is something to `finish`. On Android and
+Linux a recording ends by itself when the camera is unplugged or another app
+takes it, and `finish` still keeps what there is. On an iPhone, other apps'
+music goes on once a recording with the microphone is over.
+
 ## Building
 
 It builds with Rust 1.95 or newer and FFmpeg's development files.
