@@ -344,6 +344,9 @@ impl Recording {
     }
 
     pub fn drawn(size: (u32, u32), sound: bool, file: &Path, settings: Settings) -> Result<Self> {
+        if !fits(size) {
+            return Err(Error::Unavailable);
+        }
         let mut recording = Self::new(file, true, sound, settings.longest)?;
         recording.preview.end();
         recording.size = size;

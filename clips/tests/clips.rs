@@ -1,5 +1,9 @@
 mod shared;
 
+fn say(text: &str) {
+    println!("{text}");
+}
+
 /// A Mac plays from the main thread, so the tests leave it alone.
 fn main() {
     let asked: Vec<String> = std::env::args().skip(1).collect();

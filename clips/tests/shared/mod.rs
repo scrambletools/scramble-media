@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::say;
 use scramble_media_clips::{
     Error, Picture, Settings, Studio, camera_size, clip_details, join_clips, video_fits,
 };
@@ -96,7 +97,7 @@ fn pictures_become_videos_that_join() {
             );
             assert!(last[2] > 200 && last[0] < 60, "the last is blue: {last:?}");
         }
-        Err(problem) => println!("nothing here plays video: {problem:?}"),
+        Err(problem) => say(&format!("nothing here plays video: {problem:?}")),
     }
     studio.stop();
     for name in ["red.mp4", "blue.mp4", "small.mp4", "both.mp4"] {
@@ -112,12 +113,12 @@ fn the_largest_size_can_be_recorded() {
         (1920, 1080),
         (640, 480),
     ];
-    println!("the camera gives {:?}", camera_size(false));
+    say(&format!("the camera gives {:?}", camera_size(false)));
     let Some(size) = sizes.into_iter().find(|&size| video_fits(size)) else {
-        return println!("no video here");
+        return say("no video here");
     };
     let file = place("largest.mp4");
-    println!("the largest video is {size:?}");
+    say(&format!("the largest video is {size:?}"));
     recorded(&mut Studio::default(), &file, size, [230, 20, 20, 255]).unwrap();
     assert!(clip_details(&text(&file)).unwrap().has_pictures);
     std::fs::remove_file(&file).unwrap();
@@ -126,6 +127,10 @@ fn the_largest_size_can_be_recorded() {
 fn writing_takes() {
     let file = place("measured.mp4");
     for size in [(1080, 1080), (1920, 1080), (3840, 2160)] {
+        if !video_fits(size) {
+            say(&format!("{size:?} does not fit"));
+            continue;
+        }
         let mut studio = Studio::default();
         studio.draw(size, false, &file).unwrap();
         let start = std::time::Instant::now();
@@ -135,7 +140,7 @@ fn writing_takes() {
                 .unwrap();
         }
         studio.finish().unwrap();
-        println!("{size:?}: {:?} a picture", start.elapsed() / 60);
+        say(&format!("{size:?}: {:?} a picture", start.elapsed() / 60));
     }
     let _ = std::fs::remove_file(&file);
 }
