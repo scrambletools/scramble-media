@@ -77,7 +77,7 @@ fn film(front: bool, file: &Path) {
 }
 
 /// `clips/android/test.sh` does what is asked for here.
-fn film_while(asked: &str, file: &Path) -> (f32, f32) {
+fn film_while(asked: &str, seconds: u64, file: &Path) -> (f32, f32) {
     let mut studio = Studio::default();
     studio.film(false, file).unwrap();
     let pictures = studio.pictures().unwrap();
@@ -90,7 +90,7 @@ fn film_while(asked: &str, file: &Path) -> (f32, f32) {
     };
     film(3);
     say(&format!("PLEASE {asked}"));
-    film(6);
+    film(seconds);
     let filmed = began.elapsed().as_secs_f32();
     assert!(studio.is_recording());
     studio.finish().unwrap();
@@ -98,6 +98,23 @@ fn film_while(asked: &str, file: &Path) -> (f32, f32) {
     let details = clip_details(&file.to_string_lossy()).unwrap();
     say(&format!("{asked}: {details:?} in {filmed} seconds"));
     (details.seconds, filmed)
+}
+
+fn sees(camera: &Camera) -> bool {
+    (0..45).any(|_| camera.picture().is_some())
+}
+
+fn goes_dark(camera: &Camera) -> bool {
+    let asked = Instant::now();
+    let mut dark = Instant::now();
+    while asked.elapsed() < Duration::from_secs(15) {
+        if camera.picture().is_some() {
+            dark = Instant::now();
+        } else if dark.elapsed() > Duration::from_secs(2) {
+            return true;
+        }
+    }
+    false
 }
 
 fn run(folder: &Path) {
@@ -128,7 +145,7 @@ fn run(folder: &Path) {
         std::thread::sleep(Duration::from_secs(4));
     });
     check("a headset doesn't end a recording", || {
-        let (seconds, filmed) = film_while("plug a headset in", &folder.join("headset.mp4"));
+        let (seconds, filmed) = film_while("plug a headset in", 6, &folder.join("headset.mp4"));
         assert!((filmed - seconds).abs() < 1.0);
     });
     check("a headset doesn't end a sound", || {
@@ -143,10 +160,39 @@ fn run(folder: &Path) {
         assert!((6.0..8.0).contains(&details.seconds), "{details:?}");
     });
     check("a recording ends when the camera is taken away", || {
-        let (seconds, filmed) = film_while("take the camera away", &folder.join("taken.mp4"));
+        let (seconds, filmed) = film_while("take the camera away", 6, &folder.join("taken.mp4"));
         assert!(seconds > 2.0 && filmed - seconds > 3.0);
         say("PLEASE give the camera back");
         std::thread::sleep(Duration::from_secs(2));
+    });
+    check("the camera comes back once it is given back", || {
+        let camera = Camera::default();
+        camera.start(false, 640).unwrap();
+        assert!(sees(&camera));
+        say("PLEASE take the camera away");
+        assert!(goes_dark(&camera), "it stays on");
+        say("PLEASE give the camera back");
+        assert!(sees(&camera), "it stays off");
+    });
+    check("the camera comes back after a recording took it", || {
+        let camera = Camera::default();
+        camera.start(false, 640).unwrap();
+        assert!(sees(&camera));
+        film(false, &folder.join("between.mp4"));
+        assert!(sees(&camera), "it stays off");
+    });
+    check("the camera is off while the app is off the screen", || {
+        let camera = Camera::default();
+        camera.start(false, 640).unwrap();
+        assert!(sees(&camera));
+        say("PLEASE leave the screen for a moment");
+        assert!(goes_dark(&camera), "it stays on");
+        assert!(sees(&camera), "it stays off");
+    });
+    check("a recording ends when the app leaves the screen", || {
+        let asked = "leave the screen for a moment";
+        let (seconds, filmed) = film_while(asked, 14, &folder.join("left.mp4"));
+        assert!(seconds > 2.0 && filmed - seconds > 4.0);
     });
     check("listen", || {
         let file = folder.join("sound.m4a");

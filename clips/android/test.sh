@@ -56,13 +56,18 @@ help_out() {
         pull*) headset 0 ;;
         take*) "$adb" shell cmd media.camera set-uid-state "$app" idle ;;
         give*) "$adb" shell cmd media.camera reset-uid-state "$app" ;;
+        leave*)
+            "$adb" shell input keyevent HOME
+            sleep 9
+            "$adb" shell am start -n "$app/android.app.NativeActivity"
+            ;;
         esac
     done
 }
 help_out </dev/null >"$out/help.txt" 2>&1 &
 hands=$!
 "$adb" shell am start -W -n "$app/android.app.NativeActivity"
-for _ in $(seq 240); do
+for _ in $(seq 360); do
     said | grep -qx done && break
     if ! kill -0 "$emulator" 2>/dev/null; then
         said
@@ -74,6 +79,7 @@ for _ in $(seq 240); do
     sleep 2
 done
 said
+"$adb" shell dumpsys media.camera | grep -E 'CONNECT|EVICT|REJECT' | tail -n 60 || true
 if [ "${ANDROID_API:-35}" = 28 ]; then
     grep -m 4 -i 'aaudio.*device' "$out/log.txt" || true
 fi
