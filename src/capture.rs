@@ -429,7 +429,67 @@ struct CaptureShared {
     preview: Mutex<Option<Arc<Preview>>>,
 }
 
+/// Gives a [`Capture`] the pictures of a screen that the app takes itself, as on Android.
+pub struct Hand {
+    frames: Arc<Frames>,
+    shared: Arc<CaptureShared>,
+}
+
+impl Hand {
+    /// A picture as RGBA, each row `stride` bytes; nothing is copied while none is wanted.
+    pub fn rgba(&self, (width, height): (u32, u32), stride: usize, pixels: &[u8]) {
+        let row = width as usize * 4;
+        if row == 0
+            || stride < row
+            || pixels.len() < (height as usize).saturating_sub(1) * stride + row
+        {
+            return;
+        }
+        *self
+            .shared
+            .size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((width, height));
+        let at = Instant::now();
+        if !self.frames.wanted(at) {
+            return;
+        }
+        let mut frame = ffmpeg::frame::Video::new(Pixel::RGBA, width, height);
+        let to = frame.stride(0);
+        for (line, from) in frame
+            .data_mut(0)
+            .chunks_mut(to)
+            .zip(pixels.chunks(stride))
+            .take(height as usize)
+        {
+            line[..row].copy_from_slice(&from[..row]);
+        }
+        self.frames.push(at, frame);
+    }
+
+    /// No more pictures come, for `reason`, if there is one to tell.
+    pub fn end(&self, reason: String) {
+        *self
+            .shared
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
+}
+
 impl Capture {
+    /// Takes the pictures given to the [`Hand`].
+    pub fn handed() -> (Self, Hand) {
+        crate::init();
+        let frames = Arc::new(Frames::new());
+        let shared = Arc::new(CaptureShared::default());
+        let hand = Hand {
+            frames: frames.clone(),
+            shared: shared.clone(),
+        };
+        (Self::taking(frames, shared), hand)
+    }
+
     /// Takes the pictures of `camera`.
     pub fn camera(camera: &Camera) -> Result<Self, String> {
         crate::init();
@@ -1699,6 +1759,28 @@ mod tests {
         assert_eq!(frames.take(Duration::ZERO).len(), MOST_WAITING);
         frames.end();
         assert!(frames.take(Duration::from_millis(50)).is_empty());
+    }
+
+    #[test]
+    fn handed_pictures_lose_what_follows_each_row() {
+        let (capture, hand) = Capture::handed();
+        assert_eq!(capture.size(), None);
+        let (stride, mut pixels) = (20, Vec::new());
+        for level in [10, 20] {
+            pixels.extend([level; 16]);
+            pixels.extend([255; 4]);
+        }
+        hand.rgba((4, 3), stride, &pixels);
+        assert_eq!(capture.size(), None);
+        hand.rgba((4, 2), stride, &pixels[..36]);
+        assert_eq!(capture.size(), Some((4, 2)));
+        capture.frames.start(None);
+        let taken = capture.frames.take(Duration::ZERO);
+        let frame = &taken[0].1;
+        let line = |row: usize| &frame.data(0)[row * frame.stride(0)..][..16];
+        assert_eq!((line(0), line(1)), (&[10; 16][..], &[20; 16][..]));
+        hand.end("gone".to_owned());
+        assert_eq!(capture.ended_because().as_deref(), Some("gone"));
     }
 
     #[test]
