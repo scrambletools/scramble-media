@@ -460,6 +460,9 @@ struct CaptureShared {
     ended: Mutex<Option<String>>,
     /// The pictures are a camera's, whose colors are video's.
     camera: bool,
+    /// The pictures stay upright as the phone turns, also while recording.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    turns: bool,
     /// A camera's latest picture, made small.
     preview: Mutex<Option<Arc<Preview>>>,
 }
@@ -557,20 +560,31 @@ impl Capture {
 
     /// Takes the pictures of `camera`.
     pub fn camera(camera: &Camera) -> Result<Self, String> {
-        Self::camera_as(camera, None)
+        Self::camera_as(camera, None, false)
     }
 
     /// Takes the pictures of `camera`, as large as it gives them smoothly
     /// but no larger than a call that sends them at most `most` big needs.
     pub fn camera_up_to(camera: &Camera, most: (u32, u32)) -> Result<Self, String> {
-        Self::camera_as(camera, Some(most))
+        Self::camera_as(camera, Some(most), false)
     }
 
-    fn camera_as(camera: &Camera, most: Option<(u32, u32)>) -> Result<Self, String> {
+    /// Takes the pictures of `camera` for a call, as large as
+    /// [`Self::camera_up_to`] does where there is a `most`, upright as the
+    /// phone turns.
+    pub(crate) fn camera_in_call(
+        camera: &Camera,
+        most: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
+        Self::camera_as(camera, most, true)
+    }
+
+    fn camera_as(camera: &Camera, most: Option<(u32, u32)>, turns: bool) -> Result<Self, String> {
         crate::init();
         let frames = Arc::new(Frames::new());
         let shared = Arc::new(CaptureShared {
             camera: true,
+            turns,
             ..CaptureShared::default()
         });
         let mut taking = Self::taking(frames, shared);
@@ -1450,7 +1464,7 @@ mod camera_capture {
                 let at = stamps.taken(decoded.timestamp(), time_base);
                 #[cfg(target_os = "android")]
                 {
-                    if !frames.recording() {
+                    if shared.turns || !frames.recording() {
                         upright.follow();
                     }
                     decoded = upright.turn(decoded);
@@ -2172,27 +2186,12 @@ mod tests {
         assert_eq!(camera_name(" "), None);
     }
 
-    /// An app has threads for what Android's camera tells it, and a program in the shell has none.
-    #[cfg(target_os = "android")]
-    #[allow(unsafe_code)]
-    fn answer_binder() {
-        // SAFETY: a function of Android's own that takes and gives nothing.
-        unsafe {
-            let library = libloading::Library::new("libbinder_ndk.so").expect("binder");
-            let start: libloading::Symbol<unsafe extern "C" fn()> = library
-                .get(b"ABinderProcess_startThreadPool\0")
-                .expect("binder's threads");
-            start();
-            std::mem::forget(library);
-        }
-    }
-
     /// Each camera here gives pictures at the sizes calls ask for.
     #[test]
     #[ignore = "opens the cameras"]
     fn cameras_open_as_large_as_a_call_takes() {
         #[cfg(target_os = "android")]
-        answer_binder();
+        crate::camera_android::answer_binder();
         for camera in cameras() {
             let mut capture = Capture::camera_up_to(&camera, (1280, 720)).unwrap();
             let gives = |capture: &Capture| {

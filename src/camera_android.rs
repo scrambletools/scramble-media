@@ -237,3 +237,17 @@ fn build(
     graph.validate()?;
     Ok(graph)
 }
+
+/// An app has threads for what Android's camera tells it, and a program in the shell has none.
+#[cfg(test)]
+pub(crate) fn answer_binder() {
+    // SAFETY: a function of Android's own that takes and gives nothing.
+    unsafe {
+        let library = libloading::Library::new("libbinder_ndk.so").expect("binder");
+        let start: libloading::Symbol<unsafe extern "C" fn()> = library
+            .get(b"ABinderProcess_startThreadPool\0")
+            .expect("binder's threads");
+        start();
+        std::mem::forget(library);
+    }
+}

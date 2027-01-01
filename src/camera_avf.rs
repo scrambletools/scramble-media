@@ -421,6 +421,7 @@ impl Capture {
         frames: Arc<Frames>,
         shared: Arc<CaptureShared>,
     ) -> Result<Self, String> {
+        let turns = shared.turns;
         let previewer = Mutex::new(Previewer(None));
         let count = AtomicU64::new(0);
         let take: Take = Box::new(move |pixels: &CVPixelBuffer, at: Instant| {
@@ -446,7 +447,7 @@ impl Capture {
         });
         let wanted = most.map_or(Wanted::Size(RECORDING), Wanted::Call);
         Ok(Self {
-            _session: Session::open(&camera.id, wanted, false, take)?,
+            _session: Session::open(&camera.id, wanted, turns, take)?,
         })
     }
 }

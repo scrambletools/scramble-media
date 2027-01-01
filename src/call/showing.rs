@@ -20,6 +20,9 @@ const TAKE_WAIT: Duration = Duration::from_millis(100);
 /// as what goes out would come later and later.
 const MOST_WAITING: usize = 2;
 
+/// Pictures that wait this soon after an encoder opened waited for that.
+const OPENING: Duration = Duration::from_secs(1);
+
 /// What the coding thread and the handle share.
 #[derive(Default)]
 struct Control {
@@ -114,10 +117,7 @@ impl Showing {
         if let Some(most) = most {
             control.set_most(most);
         }
-        let capture = match control.most() {
-            Some(most) => Capture::camera_up_to(camera, most)?,
-            None => Capture::camera(camera)?,
-        };
+        let capture = Capture::camera_in_call(camera, control.most())?;
         let (frames, said) = (capture.frames(), capture.said());
         frames.start(Some(Duration::from_secs(1) / rate.max(1)));
         let capture = Arc::new(Mutex::new(capture));
@@ -262,6 +262,7 @@ fn show(
     if let Some(most) = most {
         coder.set_most(most);
     }
+    let mut opened = Instant::now();
     while !control.quit.load(Ordering::Relaxed) {
         let wanted = control.most();
         if most != wanted
@@ -277,7 +278,9 @@ fn show(
             && taken.len() > MOST_WAITING
             && let Some(last) = taken.pop()
         {
-            coder.fell_behind((last.1.width(), last.1.height()));
+            if opened.elapsed() > OPENING {
+                coder.fell_behind((last.1.width(), last.1.height()));
+            }
             taken = vec![last];
         }
         for (at, frame) in taken {
@@ -302,7 +305,12 @@ fn show(
                 .encoder
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = coder.encoder().map(ToString::to_string);
-            *control.size.lock().unwrap_or_else(PoisonError::into_inner) = coder.size();
+            let size = coder.size();
+            let mut had = control.size.lock().unwrap_or_else(PoisonError::into_inner);
+            if *had != size {
+                opened = Instant::now();
+            }
+            *had = size;
         }
     }
 }
@@ -388,6 +396,56 @@ mod tests {
             decoded += 1;
         }
         assert_eq!(decoded, coded.len());
+    }
+
+    /// A call's pictures, and the preview, turn with the phone.
+    #[cfg(target_os = "android")]
+    #[test]
+    #[ignore = "opens the cameras"]
+    fn cameras_open_and_turn_in_mid_call() {
+        crate::camera_android::answer_binder();
+        for camera in crate::capture::cameras() {
+            for most in [None, Some(FULL_SIZE)] {
+                crate::android::set_display_rotation(0);
+                let pace = (30, 2_500_000);
+                let start = Instant::now();
+                let send = |_| {};
+                let showing = match most {
+                    None => Showing::start(&camera, start, pace, None, send),
+                    Some(most) => Showing::start_up_to(most, &camera, start, pace, None, send),
+                }
+                .unwrap();
+                let waited = Instant::now();
+                let tall = |(width, height): (u32, u32)| width < height;
+                let first = loop {
+                    if let Some(size) = showing.size() {
+                        break tall(size);
+                    }
+                    assert!(waited.elapsed() < Duration::from_secs(20), "no picture");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                for quarters in [0, 1, 2, 3, 0] {
+                    crate::android::set_display_rotation(quarters);
+                    let upright = |size| (tall(size) == first) == quarters.is_multiple_of(2);
+                    let waited = Instant::now();
+                    while !(showing.size().is_some_and(upright)
+                        && showing
+                            .preview()
+                            .is_some_and(|seen| upright((seen.width, seen.height))))
+                    {
+                        assert_eq!(showing.ended_because(), None);
+                        assert!(
+                            waited.elapsed() < Duration::from_secs(10),
+                            "{}: {:?} at {quarters}",
+                            camera.name,
+                            showing.size(),
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    eprintln!("{} at {quarters}: {:?}", camera.name, showing.size());
+                }
+            }
+        }
     }
 
     /// The camera opens again as the most changes, and its pictures go on.
