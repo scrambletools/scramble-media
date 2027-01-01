@@ -18,3 +18,10 @@ pub use picture::{Candidate, CodedPicture, LEAST_BITS, MOST_SIZE, PictureCoder, 
 pub use showing::Showing;
 pub use sound::{CodedSound, SOUND_FRAME, SOUND_RATE, SoundCoder, SoundDecoder};
 pub use speaking::{SOUND_BITS, Speaking};
+
+/// Has an iPhone's sound go both ways, as [`Speaking`] does, without taking
+/// it: for an app to call before CallKit gives it the sound.
+#[cfg(target_os = "ios")]
+pub fn ready_sound() -> Result<(), String> {
+    crate::listening_ios::record(true)
+}
