@@ -42,10 +42,7 @@ impl Speaking {
         (muted, far): (bool, Option<FarEnd>),
         send: impl FnMut(CodedSound) + Send + 'static,
     ) -> Result<Self, String> {
-        let microphone = Arc::new(Mutex::new(Microphone::open_in_periods(
-            device,
-            CALL_PERIOD,
-        )?));
+        let microphone = Arc::new(Mutex::new(Microphone::open_for_call(device, CALL_PERIOD)?));
         let muted = Arc::new(AtomicBool::new(muted));
         let stop = Arc::new(AtomicBool::new(false));
         let mut coder = SoundCoder::new(SOUND_BITS)?;
@@ -151,7 +148,7 @@ fn reopen(
         return false;
     }
     reopening.tried = Some(Instant::now());
-    match Microphone::open_in_periods(device, CALL_PERIOD) {
+    match Microphone::open_for_call(device, CALL_PERIOD) {
         Ok(opened) => {
             eprintln!(
                 "scramble-media: the call's microphone was lost, and {} opened in its place",

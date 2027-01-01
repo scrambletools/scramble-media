@@ -297,6 +297,19 @@ pub struct Camera {
     pub name: String,
 }
 
+impl Camera {
+    /// Whether it faces the person, as a phone says of its own. False
+    /// where the system doesn't say.
+    pub fn is_front(&self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        return camera_macos::is_front(&self.id);
+        #[cfg(target_os = "android")]
+        return crate::camera_android::is_front(self);
+        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+        false
+    }
+}
+
 /// The cameras the system lists, and with `PLAA_TEST_CAMERA` set, FFmpeg's
 /// test picture as one, first, to try recording a camera without one.
 pub fn cameras() -> Vec<Camera> {

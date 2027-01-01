@@ -225,12 +225,19 @@ impl Microphone {
     /// Opens input device `device`, by its id, or the system's default
     /// when it is none or gone.
     pub fn open(device: Option<&str>) -> Result<Self, String> {
-        Self::open_in_periods(device, crate::audio::SERVER_PERIOD)
+        Self::open_as(device, crate::audio::SERVER_PERIOD, false)
     }
 
-    /// As [`open`](Self::open), with the sound server handing over
-    /// `period` at a time on Linux, as a call's shorter one.
-    pub(crate) fn open_in_periods(device: Option<&str>, period: Duration) -> Result<Self, String> {
+    /// As [`open`](Self::open), for a call: with the sound server handing
+    /// over `period` at a time on Linux, and on an iPhone with a Bluetooth
+    /// headset's microphone.
+    pub(crate) fn open_for_call(device: Option<&str>, period: Duration) -> Result<Self, String> {
+        Self::open_as(device, period, true)
+    }
+
+    fn open_as(device: Option<&str>, period: Duration, call: bool) -> Result<Self, String> {
+        #[cfg(not(target_os = "ios"))]
+        let _ = call;
         crate::init();
         let device = device.map(str::to_owned);
         let (sender, receiver) = mpsc::channel();
@@ -240,7 +247,7 @@ impl Microphone {
             .name("plaa-microphone".into())
             .spawn(move || {
                 #[cfg(target_os = "ios")]
-                let _listening = match crate::listening_ios::Listening::start() {
+                let _listening = match crate::listening_ios::Listening::start(call) {
                     Ok(listening) => listening,
                     Err(error) => {
                         let _ = sender.send(Err(error));

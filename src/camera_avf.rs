@@ -22,6 +22,8 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling;
 use ffmpeg_next as ffmpeg;
+#[cfg(target_os = "ios")]
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -96,6 +98,9 @@ type Candidate = (
 
 struct Ivars {
     take: Take,
+    /// Keeps them upright as the phone turns.
+    #[cfg(target_os = "ios")]
+    level: Option<Level>,
 }
 
 define_class!(
@@ -113,8 +118,14 @@ define_class!(
             &self,
             _output: &AVCaptureOutput,
             sample: &CMSampleBuffer,
-            _connection: &AVCaptureConnection,
+            connection: &AVCaptureConnection,
         ) {
+            #[cfg(target_os = "ios")]
+            if let Some(level) = &self.ivars().level {
+                level.follow(connection);
+            }
+            #[cfg(not(target_os = "ios"))]
+            let _ = connection;
             // When the camera took it, as AVFoundation stamped it, else
             // now.
             // SAFETY: the sample buffer is the callback's, valid for it.
@@ -149,8 +160,12 @@ fn host_ago(time: CMTime) -> Option<Duration> {
 }
 
 impl Taker {
-    fn new(take: Take) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(Ivars { take });
+    fn new(take: Take, #[cfg(target_os = "ios")] level: Option<Level>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(Ivars {
+            take,
+            #[cfg(target_os = "ios")]
+            level,
+        });
         // SAFETY: NSObject's init, on an object just allocated.
         unsafe { msg_send![super(this), init] }
     }
@@ -170,8 +185,9 @@ unsafe impl Send for Session {}
 
 impl Session {
     /// Opens the camera named `name` at most `wanted` big, as `choose`
-    /// says, handing each picture to `take`.
-    fn open(name: &str, wanted: (u32, u32), take: Take) -> Result<Self, String> {
+    /// says, handing each picture to `take`. An iPhone's stay upright as it
+    /// turns where `turns`, else they stay as the phone was held at first.
+    fn open(name: &str, wanted: (u32, u32), turns: bool, take: Take) -> Result<Self, String> {
         let device = camera_macos::device(name).ok_or_else(|| format!("{name} is gone"))?;
         // SAFETY: AVFoundation's capture objects, set up as its
         // documentation says: the format and frame duration set with the
@@ -196,7 +212,13 @@ impl Session {
             let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[nv12]);
             output.setVideoSettings(Some(&settings));
             output.setAlwaysDiscardsLateVideoFrames(true);
-            let taker = Taker::new(take);
+            #[cfg(target_os = "ios")]
+            let (angle, taker) = {
+                let level = Level::new(&device);
+                (level.angle(), Taker::new(take, turns.then_some(level)))
+            };
+            #[cfg(not(target_os = "ios"))]
+            let (_, taker) = (turns, Taker::new(take));
             let queue = DispatchQueue::new("run.plaa.camera", None);
             output.setSampleBufferDelegate_queue(
                 Some(ProtocolObject::from_ref(&*taker)),
@@ -214,7 +236,11 @@ impl Session {
             device.setActiveVideoMinFrameDuration(duration);
             device.setActiveVideoMaxFrameDuration(duration);
             #[cfg(target_os = "ios")]
-            stand_upright(&device, &output);
+            if let Some(connection) = objc2_av_foundation::AVMediaTypeVideo
+                .and_then(|video| output.connectionWithMediaType(video))
+            {
+                turn(&connection, angle);
+            }
             session.commitConfiguration();
             session.startRunning();
             device.unlockForConfiguration();
@@ -227,23 +253,60 @@ impl Session {
     }
 }
 
-/// The output must be in a session with the device that is not yet running.
+/// How far a camera's pictures are from upright as the phone is held.
 #[cfg(target_os = "ios")]
-unsafe fn stand_upright(device: &AVCaptureDevice, output: &AVCaptureVideoDataOutput) {
-    use objc2_av_foundation::{AVCaptureDeviceRotationCoordinator, AVMediaTypeVideo};
-    // SAFETY: as the caller ensures; an angle the connection does not take would throw.
-    unsafe {
-        let Some(connection) =
-            AVMediaTypeVideo.and_then(|video| output.connectionWithMediaType(video))
-        else {
-            return;
+struct Level {
+    level: Retained<objc2_av_foundation::AVCaptureDeviceRotationCoordinator>,
+    /// Turning takes the camera a while, in which no picture may wait for it.
+    queue: DispatchRetained<DispatchQueue>,
+    turning: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "ios")]
+impl Level {
+    fn new(device: &AVCaptureDevice) -> Self {
+        use objc2_av_foundation::AVCaptureDeviceRotationCoordinator as Coordinator;
+        // SAFETY: a video device, and no layer that shows it.
+        let level =
+            unsafe { Coordinator::initWithDevice_previewLayer(Coordinator::alloc(), device, None) };
+        Self {
+            level,
+            queue: DispatchQueue::new("run.scramble.camera-turning", None),
+            turning: Arc::default(),
+        }
+    }
+
+    fn angle(&self) -> f64 {
+        // SAFETY: a plain query.
+        unsafe { self.level.videoRotationAngleForHorizonLevelCapture() }
+    }
+
+    fn follow(&self, connection: &AVCaptureConnection) {
+        let angle = self.angle();
+        // SAFETY: plain queries.
+        let turned = unsafe {
+            connection.videoRotationAngle() != angle
+                && connection.isVideoRotationAngleSupported(angle)
         };
-        let level = AVCaptureDeviceRotationCoordinator::initWithDevice_previewLayer(
-            AVCaptureDeviceRotationCoordinator::alloc(),
-            device,
-            None,
-        );
-        let angle = level.videoRotationAngleForHorizonLevelCapture();
+        if !turned || self.turning.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        struct Turned(Retained<AVCaptureConnection>, Arc<AtomicBool>);
+        // SAFETY: a connection may be set up from any thread, as its session may.
+        unsafe impl Send for Turned {}
+        let turned = Turned(connection.retain(), self.turning.clone());
+        self.queue.exec_async(move || {
+            let Turned(connection, turning) = { turned };
+            turn(&connection, angle);
+            turning.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn turn(connection: &AVCaptureConnection, angle: f64) {
+    // SAFETY: an angle the connection does not take would throw, so it is asked first.
+    unsafe {
         if connection.isVideoRotationAngleSupported(angle) {
             connection.setVideoRotationAngle(angle);
         }
@@ -369,7 +432,7 @@ impl Capture {
             }
         });
         Ok(Self {
-            _session: Session::open(&camera.id, RECORDING, take)?,
+            _session: Session::open(&camera.id, RECORDING, false, take)?,
         })
     }
 }
@@ -915,7 +978,7 @@ impl Encoding {
                 }
             })
         };
-        let session = Session::open(&camera.id, size, take)?;
+        let session = Session::open(&camera.id, size, true, take)?;
         Ok(Self {
             _session: Some(session),
             coder,

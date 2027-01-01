@@ -15,6 +15,12 @@ Cisco's OpenH264, and a microphone's sound as Opus, its echo and noise taken out
 [sonora](https://crates.io/crates/sonora), WebRTC's sound processing in
 Rust. It plays the other side's sound through a jitter buffer.
 
+On an iPhone a call's pictures stay upright as the phone turns, and
+`Speaking` also hears a Bluetooth headset, which a recording leaves to
+music. An app that shows its calls with CallKit calls `call::ready_sound`
+before CallKit gives it the sound. `Camera::is_front` tells which camera
+faces the person.
+
 It grew up inside plaa as `plaa-media`, and its history came with it.
 
 ## Showing pictures

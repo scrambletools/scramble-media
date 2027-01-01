@@ -59,3 +59,9 @@ pub(super) fn device(name: &str) -> Option<Retained<AVCaptureDevice>> {
         // SAFETY: as in `cameras`.
         .find(|device| unsafe { device.localizedName() }.to_string() == name)
 }
+
+pub fn is_front(name: &str) -> bool {
+    device(name)
+        // SAFETY: as in `cameras`.
+        .is_some_and(|device| unsafe { device.position() } == AVCaptureDevicePosition::Front)
+}
