@@ -3,7 +3,7 @@ name: Android
 on:
   push:
     branches: [main, android-support]
-    paths: ["android/**", "src/**", "Cargo.toml", ".github/workflows/android.yml"]
+    paths: ["android/**", "src/**", "tests/data/**", "Cargo.toml", ".github/workflows/android.yml"]
   workflow_dispatch:
 
 permissions:
@@ -62,3 +62,66 @@ jobs:
           for library in "$FFMPEG_DIR"/lib/*.so; do
             "$readelf" -lW "$library" | awk '/LOAD/ && $NF != "0x4000" { exit 1 }' || { echo "$library"; exit 1; }
           done
+
+  calls:
+    name: calls on Android ${{ matrix.api }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 35]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: scrambletools/scramble-ui
+          ref: main
+          path: scramble-ui
+          sparse-checkout: android
+      - run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >>"$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev meson ninja-build
+          echo "FFMPEG_DIR=$HOME/ffmpeg/x86_64" >>"$GITHUB_ENV"
+          sudo chmod 666 /dev/kvm
+      - id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-x86_64-${{ hashFiles('android/*.sh') }}
+      - if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: android/ffmpeg.sh x86_64 "$FFMPEG_DIR"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: scramble-ui/android/cargo.sh x86_64 clippy --lib --tests -- -D warnings
+      - run: scramble-ui/android/cargo.sh x86_64 test --lib --no-run
+      - env:
+          API: ${{ matrix.api }}
+        run: |
+          image="system-images;android-$API;google_apis;x86_64"
+          bin="$ANDROID_HOME/cmdline-tools/latest/bin"
+          adb=$ANDROID_HOME/platform-tools/adb
+          export ANDROID_AVD_HOME="$HOME/.android/avd"; mkdir -p "$ANDROID_AVD_HOME"
+          printf 'y\n%.0s' {1..50} | "$bin/sdkmanager" --install emulator platform-tools "$image" >/dev/null
+          echo no | "$bin/avdmanager" create avd --force --name calls --package "$image" --device pixel_7
+          "$ANDROID_HOME/emulator/emulator" -avd calls -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
+            -camera-back emulated -camera-front emulated >emulator.txt 2>&1 &
+          timeout 300 "$adb" wait-for-device
+          for _ in $(seq 150); do [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 2; done
+          sleep 10
+          for _ in $(seq 10); do "$adb" root && break; sleep 3; done; sleep 3; timeout 60 "$adb" wait-for-device
+          test=$(find target/x86_64-linux-android -type f -perm -u+x -name 'scramble_media-*' | head -n 1)
+          "$adb" shell mkdir -p /data/local/tmp/calls
+          "$adb" push "$test" /data/local/tmp/calls/test >/dev/null
+          "$adb" push "$FFMPEG_DIR"/lib/*.so /data/local/tmp/calls/ >/dev/null
+          run() { timeout 600 "$adb" shell "cd /data/local/tmp/calls && TMPDIR=/data/local/tmp/calls LD_LIBRARY_PATH=. ./test --nocapture --test-threads=1 $*"; }
+          failed=0
+          run a_camera_goes an_encoder_that sizes:: showing:: live_pictures h264 capture:: || failed=1
+          run --ignored cameras_open || failed=1
+          [ $failed = 0 ] || "$adb" logcat -d | grep -i 'codec\|camera' | tail -n 80
+          exit $failed

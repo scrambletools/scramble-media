@@ -62,7 +62,7 @@ use objc2_video_toolbox::{
     kVTScalingMode_Letterbox, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
-use super::{Camera, CaptureShared, Frames, camera_capture, camera_macos};
+use super::{Camera, CaptureShared, Frames, SMOOTH, camera_capture, camera_macos, suits};
 use crate::coded::{Coding, LowDelay, most_a_picture};
 use crate::frame::VideoFrame;
 
@@ -70,8 +70,6 @@ use crate::frame::VideoFrame;
 const NV12: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 /// The most pictures a second a camera is opened at.
 const RATE: f64 = 30.0;
-/// A rate at least this high counts as smooth, when choosing a format.
-const SMOOTH: f64 = 25.0;
 /// The size a recording's camera is opened at, at most.
 const RECORDING: (u32, u32) = (1920, 1080);
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -88,10 +86,19 @@ type Picture = Box<dyn FnMut(Vec<u8>, Instant) + Send>;
 /// Where a call's camera shows its own pictures as they come.
 pub(crate) type Shown = Box<dyn FnMut(VideoFrame) + Send>;
 
+/// The size a camera is to give.
+#[derive(Clone, Copy)]
+enum Wanted {
+    /// This one, else the largest that fits in it.
+    Size((u32, u32)),
+    /// What a call that sends pictures at most this big needs.
+    Call((u32, u32)),
+}
+
 /// A format considered: how well it suits, by `choose`'s order, and the
 /// format with the frame duration to keep it to.
 type Candidate = (
-    (bool, bool, bool, i64),
+    (bool, bool, i64, i64),
     Retained<AVCaptureDeviceFormat>,
     CMTime,
 );
@@ -184,10 +191,10 @@ struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
-    /// Opens the camera named `name` at most `wanted` big, as `choose`
+    /// Opens the camera named `name` as `wanted`, as `choose`
     /// says, handing each picture to `take`. An iPhone's stay upright as it
     /// turns where `turns`, else they stay as the phone was held at first.
-    fn open(name: &str, wanted: (u32, u32), turns: bool, take: Take) -> Result<Self, String> {
+    fn open(name: &str, wanted: Wanted, turns: bool, take: Take) -> Result<Self, String> {
         let device = camera_macos::device(name).ok_or_else(|| format!("{name} is gone"))?;
         // SAFETY: AVFoundation's capture objects, set up as its
         // documentation says: the format and frame duration set with the
@@ -320,16 +327,16 @@ impl Drop for Session {
     }
 }
 
-/// The camera's NV12 format to open at most `wanted` big, with the frame
-/// duration to keep it to: the format of that size, else the largest that
-/// fits, else the smallest, those that come smoothly first, each at its
-/// most pictures a second up to `RATE`.
+/// The camera's NV12 format to open as `wanted`, with the frame duration to
+/// keep it to: for a size, the format of that size, else the largest that
+/// fits, else the smallest, those that come smoothly first, and for a call
+/// what [`suits`] it; each at its most pictures a second up to `RATE`.
 ///
 /// # Safety
 /// The device's formats are AVFoundation's.
 unsafe fn choose(
     device: &AVCaptureDevice,
-    wanted: (u32, u32),
+    wanted: Wanted,
 ) -> Option<(Retained<AVCaptureDeviceFormat>, CMTime)> {
     let mut best: Option<Candidate> = None;
     // SAFETY: plain queries of the formats the device lists.
@@ -344,14 +351,19 @@ unsafe fn choose(
             let Some((rate, duration)) = fastest(&format) else {
                 continue;
             };
-            let area = i64::from(size.0) * i64::from(size.1);
-            let fits = size.0 <= wanted.0 && size.1 <= wanted.1;
-            let key = (
-                size == wanted,
-                rate >= SMOOTH,
-                fits,
-                if fits { area } else { -area },
-            );
+            let key = match wanted {
+                Wanted::Call(most) => suits(size, rate, most),
+                Wanted::Size(wanted) => {
+                    let area = i64::from(size.0) * i64::from(size.1);
+                    let fits = size.0 <= wanted.0 && size.1 <= wanted.1;
+                    (
+                        size == wanted,
+                        rate >= SMOOTH,
+                        i64::from(fits),
+                        if fits { area } else { -area },
+                    )
+                }
+            };
             if best.as_ref().is_none_or(|(kept, _, _)| key > *kept) {
                 best = Some((key, format, duration));
             }
@@ -405,6 +417,7 @@ unsafe impl Send for Previewer {}
 impl Capture {
     pub(super) fn open(
         camera: &Camera,
+        most: Option<(u32, u32)>,
         frames: Arc<Frames>,
         shared: Arc<CaptureShared>,
     ) -> Result<Self, String> {
@@ -431,8 +444,9 @@ impl Capture {
                 frames.push(at, frame);
             }
         });
+        let wanted = most.map_or(Wanted::Size(RECORDING), Wanted::Call);
         Ok(Self {
-            _session: Session::open(&camera.id, RECORDING, false, take)?,
+            _session: Session::open(&camera.id, wanted, false, take)?,
         })
     }
 }
@@ -978,7 +992,7 @@ impl Encoding {
                 }
             })
         };
-        let session = Session::open(&camera.id, size, true, take)?;
+        let session = Session::open(&camera.id, Wanted::Size(size), true, take)?;
         Ok(Self {
             _session: Some(session),
             coder,

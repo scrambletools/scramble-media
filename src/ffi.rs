@@ -592,6 +592,73 @@ pub fn picture_kind(stream: &ffmpeg::format::stream::Stream) -> PictureKind {
     }
 }
 
+/// The size of the pictures `data` starts, H.264 in Annex B with its
+/// parameter sets.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub fn h264_size(data: &[u8]) -> Option<(u32, u32)> {
+    let length = i32::try_from(data.len()).ok()?;
+    let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264)?;
+    let mut context = ffmpeg::codec::Context::new_with_codec(codec);
+    // FFmpeg reads past the end of what it parses.
+    let mut padded = data.to_vec();
+    padded.resize(data.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize, 0);
+    // SAFETY: the parser is checked and closed, and reads `length` octets of `padded`, which outlives it.
+    unsafe {
+        let parser = ffi::av_parser_init(ffi::AVCodecID::AV_CODEC_ID_H264 as _);
+        if parser.is_null() {
+            return None;
+        }
+        (*parser).flags |= ffi::PARSER_FLAG_COMPLETE_FRAMES;
+        let (mut out, mut size) = (std::ptr::null_mut(), 0);
+        ffi::av_parser_parse2(
+            parser,
+            context.as_mut_ptr(),
+            &mut out,
+            &mut size,
+            padded.as_ptr(),
+            length,
+            ffi::AV_NOPTS_VALUE,
+            ffi::AV_NOPTS_VALUE,
+            0,
+        );
+        let found = ((*parser).width, (*parser).height);
+        ffi::av_parser_close(parser);
+        u32::try_from(found.0)
+            .ok()
+            .zip(u32::try_from(found.1).ok())
+            .filter(|(width, height)| *width > 0 && *height > 0)
+    }
+}
+
+/// Tells an unopened decoder its pictures' size and parameter sets, as a
+/// phone's own needs before it opens.
+#[cfg(target_os = "android")]
+pub fn set_stream(context: &mut ffmpeg::codec::Context, size: (u32, u32), sets: &[u8]) -> bool {
+    let (Ok(width), Ok(height), Ok(length)) = (
+        i32::try_from(size.0),
+        i32::try_from(size.1),
+        i32::try_from(sets.len()),
+    ) else {
+        return false;
+    };
+    // SAFETY: the context is valid and unopened, and owns the memory it is given, which is as long as FFmpeg asks.
+    unsafe {
+        let context = context.as_mut_ptr();
+        let copy =
+            ffi::av_mallocz(sets.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize).cast::<u8>();
+        if copy.is_null() || !(*context).extradata.is_null() {
+            ffi::av_free(copy.cast());
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(sets.as_ptr(), copy, sets.len());
+        (*context).extradata = copy;
+        (*context).extradata_size = length;
+        (*context).width = width;
+        (*context).height = height;
+        true
+    }
+}
+
 #[cfg(target_os = "android")]
 pub fn eight_bits(kind: PictureKind) -> bool {
     // SAFETY: FFmpeg gives null for a format it does not know, and a static description otherwise.

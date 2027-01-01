@@ -3027,6 +3027,106 @@ mod tests {
         }
     }
 
+    /// A call's pictures go on showing as they change size, up to 4K.
+    #[test]
+    fn live_pictures_go_on_as_they_change_size() {
+        use crate::call::{Candidate, CodedPicture, FULL_SIZE, PictureCoder, candidates};
+        crate::init();
+        let sizes = [
+            (640, 352),
+            FULL_SIZE,
+            (1280, 720),
+            (2560, 1440),
+            (1920, 1072),
+            (1072, 1920),
+        ];
+        let mut coders = candidates(None);
+        coders.push(Candidate::Ffmpeg("libx264"));
+        // Coded first, and smaller where the encoder takes no more.
+        let mut coded = Vec::new();
+        for size in sizes {
+            let mut coder = PictureCoder::with(coders.clone(), 30, 15_000_000);
+            coder.set_most(size);
+            let mut frame =
+                ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, size.0, size.1);
+            let mut run = Vec::new();
+            for number in 0..20u8 {
+                for plane in 0..3 {
+                    frame
+                        .data_mut(plane)
+                        .fill(if plane == 0 { 60 + number * 8 } else { 128 });
+                }
+                let time = Duration::from_millis(u64::from(number) * 33);
+                run.extend(coder.code(&frame, time).unwrap_or_default());
+            }
+            run.extend(coder.finish());
+            if let Some(first) = run.first() {
+                let size = crate::ffi::h264_size(&first.data).expect("a size");
+                coded.push((size, run));
+            }
+        }
+        // 4K coded elsewhere, for encoders that don't take it, each picture after a delimiter.
+        let full = include_bytes!("../tests/data/4k.h264");
+        let mut starts: Vec<usize> = full
+            .windows(5)
+            .enumerate()
+            .filter(|(_, unit)| *unit == [0, 0, 0, 1, 9])
+            .map(|(at, _)| at)
+            .collect();
+        starts.push(full.len());
+        let run = starts.windows(2).map(|ends| CodedPicture {
+            time: Duration::ZERO,
+            data: full[ends[0]..ends[1]].to_vec(),
+            key: true,
+        });
+        coded.push((FULL_SIZE, run.collect()));
+        let (sent, pictures) = mpsc::channel();
+        let video = LiveVideo::new(Box::new(move |timeout| pictures.recv_timeout(timeout).ok()))
+            .coded_as(LiveCodec::H264);
+        let player = Player::open(
+            Source::Live {
+                id: "far".into(),
+                name: "Far".into(),
+            },
+            Options {
+                live_video: Some(video),
+                ..Options::default()
+            },
+            |_| {},
+        );
+        for (size, run) in coded {
+            let mut seen = 0;
+            let mut look = || {
+                seen += u32::from(
+                    player
+                        .picture()
+                        .is_some_and(|picture| (picture.width, picture.height) == size),
+                );
+                seen
+            };
+            for picture in run {
+                sent.send(LiveItem::Coded(LivePicture {
+                    codec: LiveCodec::H264,
+                    data: picture.data,
+                    key: picture.key,
+                    at: None,
+                }))
+                .expect("the player takes pictures");
+                std::thread::sleep(Duration::from_millis(33));
+                look();
+            }
+            let waited = Instant::now();
+            while look() == 0 {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(20),
+                    "no picture of {size:?} showed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            eprintln!("{size:?} showed");
+        }
+    }
+
     /// Writes a movie of `seconds` to `path`, 60 pictures a second with
     /// silent sound.
     fn write_movie(path: &Path, seconds: i64) {

@@ -103,6 +103,16 @@ pub fn sps(data: &[u8]) -> Option<Sps> {
     None
 }
 
+/// What comes before the first slice in `data`, H.264 in Annex B: a key
+/// picture's parameter sets, as a decoder takes them first.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub fn before_slices(data: &[u8]) -> &[u8] {
+    let slice = data
+        .windows(4)
+        .position(|unit| unit[..3] == [0, 0, 1] && matches!(unit[3] & 0x1f, 1..=5));
+    &data[..slice.unwrap_or(0)]
+}
+
 /// The first `count` octets of a NAL unit's payload, without the
 /// emulation prevention octets (the 3 after two zero octets) in it.
 fn unescaped(payload: &[u8], count: usize) -> Option<Vec<u8>> {
@@ -145,6 +155,15 @@ mod tests {
         assert!(sps.basic_video());
         assert_eq!(super::sps(&[0, 0, 1, 0x65, 0x88, 0x84]), None);
         assert_eq!(super::sps(&[0, 0, 1, 0x67, 0x42]), None);
+    }
+
+    #[test]
+    fn the_sets_end_where_the_slices_start() {
+        let unit = [
+            0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88,
+        ];
+        assert_eq!(before_slices(&unit), &unit[..10]);
+        assert!(before_slices(&[0, 0, 1, 0x41, 0x9a]).is_empty());
     }
 
     fn sps_of(profile: u8, constraints: u8, level: u8) -> Sps {

@@ -9,13 +9,17 @@ mod hearing;
 mod mediacodec;
 mod picture;
 mod showing;
+mod sizes;
 mod sound;
 mod speaking;
 
 pub use cleaning::FarEnd;
 pub use hearing::Hearing;
-pub use picture::{Candidate, CodedPicture, LEAST_BITS, MOST_SIZE, PictureCoder, candidates};
+pub use picture::{
+    Candidate, CodedPicture, FULL_SIZE, LEAST_BITS, MOST_SIZE, PictureCoder, candidates,
+};
 pub use showing::Showing;
+pub(crate) use sizes::fit;
 pub use sound::{CodedSound, SOUND_FRAME, SOUND_RATE, SoundCoder, SoundDecoder};
 pub use speaking::{SOUND_BITS, Speaking};
 

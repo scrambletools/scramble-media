@@ -389,6 +389,28 @@ pub struct Preview {
     pub count: u64,
 }
 
+/// How well a camera's format suits a call that sends pictures at most
+/// `most` big, the best the greatest: one no larger than a call can send,
+/// that comes smoothly, gives the largest picture, and is no larger than
+/// that takes.
+pub(crate) fn suits(size: (u32, u32), rate: f64, most: (u32, u32)) -> (bool, bool, i64, i64) {
+    let area = |(width, height): (u32, u32)| i64::from(width) * i64::from(height);
+    let full = crate::call::FULL_SIZE;
+    (
+        size.0 <= full.0 && size.1 <= full.1,
+        rate >= SMOOTH,
+        area(crate::call::fit(size, most)),
+        -area(size),
+    )
+}
+
+/// A rate at least this high counts as smooth.
+pub(crate) const SMOOTH: f64 = 25.0;
+
+#[cfg(target_os = "linux")]
+#[path = "camera_linux.rs"]
+mod camera_linux;
+
 #[cfg(target_vendor = "apple")]
 #[path = "camera_macos.rs"]
 mod camera_macos;
@@ -440,6 +462,36 @@ struct CaptureShared {
     camera: bool,
     /// A camera's latest picture, made small.
     preview: Mutex<Option<Arc<Preview>>>,
+}
+
+/// What a [`Capture`] says of itself, wherever that is.
+#[derive(Clone)]
+pub(crate) struct Said(Arc<CaptureShared>);
+
+impl Said {
+    pub fn size(&self) -> Option<(u32, u32)> {
+        *self.0.size.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn preview(&self) -> Option<Arc<Preview>> {
+        self.0
+            .preview
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn ended_because(&self) -> Option<String> {
+        self.0
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn end(&self, reason: String) {
+        *self.0.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
 }
 
 /// Gives a [`Capture`] the pictures of a screen that the app takes itself, as on Android.
@@ -505,29 +557,63 @@ impl Capture {
 
     /// Takes the pictures of `camera`.
     pub fn camera(camera: &Camera) -> Result<Self, String> {
+        Self::camera_as(camera, None)
+    }
+
+    /// Takes the pictures of `camera`, as large as it gives them smoothly
+    /// but no larger than a call that sends them at most `most` big needs.
+    pub fn camera_up_to(camera: &Camera, most: (u32, u32)) -> Result<Self, String> {
+        Self::camera_as(camera, Some(most))
+    }
+
+    fn camera_as(camera: &Camera, most: Option<(u32, u32)>) -> Result<Self, String> {
         crate::init();
         let frames = Arc::new(Frames::new());
         let shared = Arc::new(CaptureShared {
             camera: true,
             ..CaptureShared::default()
         });
+        let mut taking = Self::taking(frames, shared);
+        taking.open_camera(camera, most)?;
+        Ok(taking)
+    }
+
+    fn open_camera(&mut self, camera: &Camera, most: Option<(u32, u32)>) -> Result<(), String> {
+        let (frames, shared) = (self.frames.clone(), self.shared.clone());
         // A Mac's camera through AVFoundation, at the rate it gives;
         // FFmpeg's input where that will not open it.
         #[cfg(target_vendor = "apple")]
         if camera.input == "avfoundation" {
-            match camera_avf::Capture::open(camera, frames.clone(), shared.clone()) {
+            match camera_avf::Capture::open(camera, most, frames.clone(), shared.clone()) {
                 Ok(capture) => {
-                    let mut taking = Self::taking(frames, shared);
-                    taking.mac_camera = Some(capture);
-                    return Ok(taking);
+                    self.mac_camera = Some(capture);
+                    return Ok(());
                 }
                 Err(error) => eprintln!("plaa: {} through AVFoundation: {error}", camera.name),
             }
         }
-        let capture = camera_capture::Capture::open(camera, frames.clone(), shared.clone())?;
-        let mut taking = Self::taking(frames, shared);
-        taking.camera = Some(capture);
-        Ok(taking)
+        self.camera = Some(camera_capture::Capture::open(camera, most, frames, shared)?);
+        Ok(())
+    }
+
+    /// Opens `camera` again for a call that sends at most `most`, as
+    /// [`Self::camera_up_to`] does. What takes its pictures goes on, with
+    /// none for a moment.
+    pub(crate) fn reopen(&mut self, camera: &Camera, most: (u32, u32)) -> Result<(), String> {
+        drop(self.camera.take());
+        #[cfg(target_vendor = "apple")]
+        drop(self.mac_camera.take());
+        *self
+            .shared
+            .size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.open_camera(camera, Some(most))
+    }
+
+    /// What it says of itself, for another part to ask.
+    pub(crate) fn said(&self) -> Said {
+        Said(self.shared.clone())
     }
 
     /// A capture taking pictures into `frames`, of no source yet.
@@ -1132,6 +1218,75 @@ mod camera_capture {
         }
     }
 
+    type Options = Vec<(&'static str, String)>;
+
+    /// DirectShow opens a camera only at a size it has, and FFmpeg doesn't say which those are.
+    #[cfg(windows)]
+    const USUAL: [(u32, u32); 11] = [
+        (3840, 2160),
+        (2592, 1944),
+        (2560, 1440),
+        (1920, 1080),
+        (1600, 1200),
+        (1600, 896),
+        (1280, 960),
+        (1280, 720),
+        (960, 540),
+        (640, 480),
+        (640, 360),
+    ];
+
+    /// The options to open `camera` with for a call that sends at most `most`, the best first.
+    fn call_attempts(camera: &Camera, most: (u32, u32)) -> Vec<Options> {
+        // On Windows a size is tried without knowing that the camera has it.
+        const TRIED: usize = if cfg!(windows) { 11 } else { 3 };
+        let mut found: Vec<((bool, bool, i64, i64), Options)> = Vec::new();
+        let mut offer = |size: (u32, u32), rate: f64, more: Options| {
+            let mut options = vec![
+                ("video_size", format!("{}x{}", size.0, size.1)),
+                ("framerate", "30".to_owned()),
+            ];
+            options.extend(more);
+            found.push((super::suits(size, rate, most), options));
+        };
+        match camera.input.as_str() {
+            #[cfg(target_os = "linux")]
+            "v4l2" => {
+                for offered in super::camera_linux::offered(&camera.id, crate::call::FULL_SIZE) {
+                    offer(
+                        offered.size,
+                        offered.rate,
+                        vec![("input_format", offered.format.to_owned())],
+                    );
+                }
+            }
+            #[cfg(target_os = "android")]
+            "android_camera" => {
+                for (size, rate) in crate::camera_android::sizes(&camera.id) {
+                    offer(size, rate, Vec::new());
+                }
+            }
+            #[cfg(windows)]
+            "dshow" => {
+                for size in USUAL {
+                    // Room for a few raw pictures, or FFmpeg drops most of them.
+                    let room = size.0 * size.1 * 2 * 4;
+                    offer(size, 30.0, vec![("rtbufsize", room.to_string())]);
+                }
+            }
+            _ => {
+                let _ = &mut offer;
+            }
+        }
+        // Stable, so what comes first of those alike stays first.
+        found.sort_by_key(|(suits, _)| std::cmp::Reverse(*suits));
+        found
+            .into_iter()
+            .take(TRIED)
+            .map(|(_, options)| options)
+            .collect()
+    }
+
     /// The camera's thread, and the flag that ends it.
     pub struct Capture {
         quit: Arc<AtomicBool>,
@@ -1141,6 +1296,7 @@ mod camera_capture {
     impl Capture {
         pub fn open(
             camera: &Camera,
+            most: Option<(u32, u32)>,
             frames: Arc<Frames>,
             shared: Arc<CaptureShared>,
         ) -> Result<Self, String> {
@@ -1150,7 +1306,7 @@ mod camera_capture {
                 let (camera, quit) = (camera.clone(), quit.clone());
                 std::thread::Builder::new()
                     .name("plaa-camera".into())
-                    .spawn(move || match open(&camera) {
+                    .spawn(move || match open(&camera, most) {
                         Ok(opened) => {
                             let _ = ready.send(Ok(()));
                             #[cfg(target_os = "android")]
@@ -1214,14 +1370,21 @@ mod camera_capture {
         ffmpeg::decoder::Video,
     );
 
-    fn open(camera: &Camera) -> Result<Opened, String> {
+    fn open(camera: &Camera, most: Option<(u32, u32)>) -> Result<Opened, String> {
         let format = device_input(&camera.input)
             .map(ffmpeg::Format::Input)
             .ok_or_else(|| format!("this FFmpeg has no {} input", camera.input))?;
         let mut last = String::new();
-        for options in attempts(&camera.input) {
+        let usual = attempts(&camera.input).into_iter().map(|options| {
+            options
+                .into_iter()
+                .map(|(key, value)| (key, value.to_owned()))
+                .collect()
+        });
+        let called = most.map_or_else(Vec::new, |most| call_attempts(camera, most));
+        for options in called.into_iter().chain(usual) {
             let mut dictionary = ffmpeg::Dictionary::new();
-            for (key, value) in options {
+            for (key, value) in &options {
                 dictionary.set(key, value);
             }
             if cfg!(target_os = "android") && camera.input == "android_camera" {
@@ -1336,16 +1499,15 @@ mod camera_capture {
             .as_ref()
             .is_none_or(|(built, _)| *built != (width, height, format))
         {
-            let scaler = scaling::Context::get(
-                format,
-                width,
-                height,
-                Pixel::RGBA,
-                shown.0,
-                shown.1,
-                scaling::Flags::BILINEAR,
-            )
-            .ok()?;
+            // Half the work, which each of a 4K camera's pictures is worth.
+            let flags = if width.max(height) > 1920 {
+                scaling::Flags::FAST_BILINEAR
+            } else {
+                scaling::Flags::BILINEAR
+            };
+            let scaler =
+                scaling::Context::get(format, width, height, Pixel::RGBA, shown.0, shown.1, flags)
+                    .ok()?;
             *previewer = Some(((width, height, format), scaler));
         }
         let (_, scaler) = previewer.as_mut()?;
@@ -1966,6 +2128,34 @@ mod tests {
     }
 
     #[test]
+    fn a_call_opens_a_camera_no_larger_than_it_needs() {
+        let best = |most, offered: &[((u32, u32), f64)]| {
+            offered
+                .iter()
+                .max_by_key(|(size, rate)| suits(*size, *rate, most))
+                .map(|(size, _)| *size)
+        };
+        let phone = [
+            ((4032, 3024), 30.0),
+            ((3840, 2160), 30.0),
+            ((1920, 1440), 30.0),
+            ((1920, 1080), 30.0),
+            ((1280, 960), 30.0),
+            ((1280, 720), 30.0),
+            ((640, 480), 30.0),
+        ];
+        assert_eq!(best((3840, 2160), &phone), Some((3840, 2160)));
+        assert_eq!(best((1920, 1080), &phone), Some((1920, 1080)));
+        assert_eq!(best((1280, 720), &phone), Some((1280, 720)));
+        // One too slow at its largest, and one with only larger than asked.
+        let slow = [((3840, 2160), 15.0), ((1920, 1080), 30.0)];
+        assert_eq!(best((3840, 2160), &slow), Some((1920, 1080)));
+        assert_eq!(best((1280, 720), &slow), Some((1920, 1080)));
+        let dim = [((1280, 720), 10.0), ((640, 480), 15.0)];
+        assert_eq!(best((3840, 2160), &dim), Some((1280, 720)));
+    }
+
+    #[test]
     fn cameras_are_named_once() {
         assert_eq!(
             camera_name("Anker PowerConf C200: Anker Pow").as_deref(),
@@ -1980,6 +2170,52 @@ mod tests {
             Some("Logitech: C920")
         );
         assert_eq!(camera_name(" "), None);
+    }
+
+    /// An app has threads for what Android's camera tells it, and a program in the shell has none.
+    #[cfg(target_os = "android")]
+    #[allow(unsafe_code)]
+    fn answer_binder() {
+        // SAFETY: a function of Android's own that takes and gives nothing.
+        unsafe {
+            let library = libloading::Library::new("libbinder_ndk.so").expect("binder");
+            let start: libloading::Symbol<unsafe extern "C" fn()> = library
+                .get(b"ABinderProcess_startThreadPool\0")
+                .expect("binder's threads");
+            start();
+            std::mem::forget(library);
+        }
+    }
+
+    /// Each camera here gives pictures at the sizes calls ask for.
+    #[test]
+    #[ignore = "opens the cameras"]
+    fn cameras_open_as_large_as_a_call_takes() {
+        #[cfg(target_os = "android")]
+        answer_binder();
+        for camera in cameras() {
+            let mut capture = Capture::camera_up_to(&camera, (1280, 720)).unwrap();
+            let gives = |capture: &Capture| {
+                let waited = Instant::now();
+                while capture.size().is_none() && waited.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                capture.frames.start(None);
+                std::thread::sleep(Duration::from_secs(2));
+                let count = capture.frames.take(Duration::ZERO).len() as u64 + capture.dropped();
+                capture.frames.end();
+                let size = capture.size().expect("a picture");
+                eprintln!("{}: {size:?}, {} a second", camera.name, count / 2);
+                size
+            };
+            let small = gives(&capture);
+            capture.reopen(&camera, crate::call::FULL_SIZE).unwrap();
+            let full = gives(&capture);
+            capture.reopen(&camera, (1280, 720)).unwrap();
+            assert_eq!(gives(&capture), small);
+            assert!(full.0 * full.1 >= small.0 * small.1);
+            assert_eq!(capture.ended_because(), None);
+        }
     }
 
     #[test]

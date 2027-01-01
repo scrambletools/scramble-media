@@ -18,10 +18,14 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSlices;
 
+use super::sizes::{Sizes, fit};
 use crate::ffi::{self, HardwareFrames};
 
 /// The largest picture a call sends: 720p, on its side for one taller than wide, its shape kept.
 pub const MOST_SIZE: (u32, u32) = (1280, 720);
+
+/// The largest picture a call can send, for one that sends the camera's own.
+pub const FULL_SIZE: (u32, u32) = (3840, 2160);
 
 /// The fewest bits a second a picture is coded at.
 pub const LEAST_BITS: u64 = 150_000;
@@ -37,6 +41,9 @@ const KEY_EVERY: Duration = Duration::from_secs(10);
 const CHANGE_BY: f64 = 0.25;
 const CHANGE_AFTER: Duration = Duration::from_secs(3);
 const CHANGE_FALL: f64 = 0.4;
+
+/// An encoder that has coded none of this many pictures doesn't take their size.
+const SILENT: u32 = 30;
 
 /// An encoder a call may code with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,12 +158,19 @@ pub struct PictureCoder {
     /// Pictures a second the encoder is told to expect.
     rate: u32,
     bits: u64,
-    most: (u32, u32),
+    /// How large pictures are, once the app says; until then [`MOST_SIZE`] at most.
+    sizes: Option<Sizes>,
     key_wanted: bool,
     /// The candidates to try, in order, and the one that opened last.
-    candidates: Vec<Candidate>,
+    candidates: Vec<Tried>,
     chosen: Option<usize>,
     opened: Option<Opened>,
+}
+
+struct Tried {
+    candidate: Candidate,
+    /// The first of the sizes that it didn't refuse.
+    refused: usize,
 }
 
 /// An open encoder, and the pictures made ready for it.
@@ -170,6 +184,8 @@ struct Opened {
     bits: u64,
     since: Instant,
     last_key: Option<Duration>,
+    /// The pictures given to it until it coded one.
+    silent: Option<u32>,
 }
 
 enum Engine {
@@ -194,7 +210,11 @@ impl PictureCoder {
     /// A coder for about `rate` pictures a second at `bits` a second,
     /// trying this computer's encoders, then OpenH264 from `openh264`.
     pub fn new(rate: u32, bits: u64, openh264: Option<&Path>) -> Self {
-        Self::with(candidates(openh264), rate, bits)
+        let mut candidates = candidates(openh264);
+        if cfg!(test) {
+            candidates.push(Candidate::Ffmpeg("libx264"));
+        }
+        Self::with(candidates, rate, bits)
     }
 
     /// A coder trying only `candidates`, in order.
@@ -203,9 +223,15 @@ impl PictureCoder {
         Self {
             rate: rate.clamp(1, 60),
             bits: bits.max(LEAST_BITS),
-            most: MOST_SIZE,
+            sizes: None,
             key_wanted: false,
-            candidates,
+            candidates: candidates
+                .into_iter()
+                .map(|candidate| Tried {
+                    candidate,
+                    refused: 0,
+                })
+                .collect(),
             chosen: None,
             opened: None,
         }
@@ -214,7 +240,56 @@ impl PictureCoder {
     /// The encoder coding now, once a picture has been coded.
     pub fn encoder(&self) -> Option<&Candidate> {
         self.opened.as_ref()?;
-        self.chosen.map(|chosen| &self.candidates[chosen])
+        self.chosen.map(|chosen| &self.candidates[chosen].candidate)
+    }
+
+    /// The size pictures are coded at now, once one has been.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.opened.as_ref().map(|opened| opened.size)
+    }
+
+    /// Codes pictures at most `most` big from now on, up to [`FULL_SIZE`],
+    /// and smaller while the bits a second are too few for that, an encoder
+    /// refuses it or this computer doesn't keep up.
+    pub fn set_most(&mut self, most: (u32, u32)) {
+        self.sizes = Some(Sizes::new(most, self.rate));
+        for tried in &mut self.candidates {
+            tried.refused = 0;
+        }
+    }
+
+    /// Notes that pictures of `shape` come faster than they are coded.
+    pub(super) fn fell_behind(&mut self, shape: (u32, u32)) {
+        let refused = self
+            .chosen
+            .map_or(0, |chosen| self.candidates[chosen].refused);
+        if let Some(sizes) = &mut self.sizes {
+            sizes.fell_behind(refused, shape, Instant::now());
+        }
+    }
+
+    fn size_for(&self, candidate: usize, shape: (u32, u32)) -> (u32, u32) {
+        let most = self.sizes.as_ref().map_or(MOST_SIZE, |sizes| {
+            sizes.most(
+                self.candidates
+                    .get(candidate)
+                    .map_or(0, |tried| tried.refused),
+            )
+        });
+        fitted_size(shape, most)
+    }
+
+    /// Has `candidate` code smaller pictures, if it may.
+    fn make_smaller(&mut self, candidate: usize, shape: (u32, u32)) -> bool {
+        let tried = &mut self.candidates[candidate];
+        let smaller = self
+            .sizes
+            .as_ref()
+            .and_then(|sizes| sizes.smaller(tried.refused, shape));
+        if let Some(step) = smaller {
+            tried.refused = step;
+        }
+        smaller.is_some()
     }
 
     /// Whether any encoder is left to try: none is once each has failed.
@@ -238,7 +313,11 @@ impl PictureCoder {
         frame: &ffmpeg::frame::Video,
         time: Duration,
     ) -> Result<Vec<CodedPicture>, String> {
-        let size = fitted_size((frame.width(), frame.height()), self.most);
+        let shape = (frame.width(), frame.height());
+        if let Some(sizes) = &mut self.sizes {
+            sizes.follow(self.bits, Instant::now());
+        }
+        let size = self.size_for(self.chosen.unwrap_or(0), shape);
         let (reopen, change) = match &self.opened {
             None => (true, false),
             Some(opened) => {
@@ -254,7 +333,7 @@ impl PictureCoder {
         if reopen {
             coded = self.finish();
             self.opened = None;
-            self.open(size)?;
+            self.open(shape)?;
         }
         let Some(opened) = self.opened.as_mut() else {
             return Err("no encoder".into());
@@ -275,22 +354,33 @@ impl PictureCoder {
             || opened
                 .last_key
                 .is_none_or(|last| time.saturating_sub(last) >= KEY_EVERY);
-        match opened.code(frame, time, key) {
+        let result = opened.code(frame, time, key).and_then(|more| {
+            opened.silent = match opened.silent {
+                Some(given) if more.is_empty() => Some(given + 1),
+                _ => None,
+            };
+            if self.sizes.is_some() && opened.silent == Some(SILENT) {
+                return Err("it codes nothing".into());
+            }
+            Ok(more)
+        });
+        match result {
             Ok(more) => {
                 coded.extend(more);
                 Ok(coded)
             }
             Err(error) => {
-                // An encoder that fails as it runs is passed over for the next.
-                let failed = self
-                    .chosen
-                    .map(|chosen| self.candidates[chosen].to_string());
-                eprintln!(
-                    "scramble-media: {} failed: {error}",
-                    failed.unwrap_or_default()
-                );
-                if let Some(chosen) = self.chosen.take() {
-                    self.candidates.remove(chosen);
+                // One that never coded a picture may take smaller ones; one that fails as it runs is passed over for the next.
+                let started = opened.silent.is_none();
+                if let Some(chosen) = self.chosen {
+                    eprintln!(
+                        "scramble-media: {} failed at {}x{}: {error}",
+                        self.candidates[chosen].candidate, size.0, size.1
+                    );
+                    if started || !self.make_smaller(chosen, shape) {
+                        self.candidates.remove(chosen);
+                        self.chosen = None;
+                    }
                 }
                 self.opened = None;
                 self.key_wanted = true;
@@ -326,46 +416,42 @@ impl PictureCoder {
             || (change.abs() >= CHANGE_BY && opened.since.elapsed() >= CHANGE_AFTER)
     }
 
-    /// Opens the first candidate that opens for pictures `size` big,
-    /// starting from the one that opened before.
-    fn open(&mut self, size: (u32, u32)) -> Result<(), String> {
+    /// Opens the first candidate that opens for pictures of `shape`, or for
+    /// smaller ones where it may, starting from the one that opened before.
+    fn open(&mut self, shape: (u32, u32)) -> Result<(), String> {
         let start = self.chosen.unwrap_or(0);
         let order = (start..self.candidates.len()).chain(0..start);
         for index in order {
-            let candidate = &self.candidates[index];
-            let engine = match candidate {
-                Candidate::OpenH264(path) => open_openh264(path, self.rate, self.bits),
-                #[cfg(target_os = "android")]
-                Candidate::MediaCodec => {
-                    super::mediacodec::Encoder::open(size, self.rate, self.bits, KEY_EVERY)
-                        .map(|encoder| (encoder.pixel(), encoder))
-                        .map(|(pixel, encoder)| (Engine::MediaCodec(encoder), pixel))
+            loop {
+                let size = self.size_for(index, shape);
+                if let Some((engine, pixel)) = self.open_at(index, size) {
+                    if self.chosen != Some(index) {
+                        eprintln!(
+                            "scramble-media: a call's pictures code with {} at {}x{}",
+                            self.candidates[index].candidate, size.0, size.1
+                        );
+                    }
+                    self.chosen = Some(index);
+                    self.opened = Some(Opened {
+                        engine,
+                        size,
+                        pixel,
+                        scaler: None,
+                        scaled: ffmpeg::frame::Video::new(pixel, size.0, size.1),
+                        bits: self.bits,
+                        since: Instant::now(),
+                        last_key: None,
+                        silent: Some(0),
+                    });
+                    return Ok(());
                 }
-                _ => open_ffmpeg(candidate, size, self.rate, self.bits),
-            };
-            let Some((engine, pixel)) = engine else {
-                continue;
-            };
-            if self.chosen != Some(index) {
-                eprintln!(
-                    "scramble-media: a call's pictures code with {candidate} at {}x{}",
-                    size.0, size.1
-                );
+                if !self.make_smaller(index, shape) {
+                    break;
+                }
             }
-            self.chosen = Some(index);
-            self.opened = Some(Opened {
-                engine,
-                size,
-                pixel,
-                scaler: None,
-                scaled: ffmpeg::frame::Video::new(pixel, size.0, size.1),
-                bits: self.bits,
-                since: Instant::now(),
-                last_key: None,
-            });
-            return Ok(());
         }
         // None will, so none is tried again.
+        let size = self.size_for(start, shape);
         self.candidates.clear();
         self.chosen = None;
         Err(format!(
@@ -373,29 +459,30 @@ impl PictureCoder {
             size.0, size.1
         ))
     }
+
+    fn open_at(&self, index: usize, size: (u32, u32)) -> Option<(Engine, Pixel)> {
+        match &self.candidates[index].candidate {
+            Candidate::OpenH264(path) => open_openh264(path, self.rate, self.bits),
+            #[cfg(target_os = "android")]
+            Candidate::MediaCodec => {
+                super::mediacodec::Encoder::open(size, self.rate, self.bits, KEY_EVERY)
+                    .map(|encoder| (encoder.pixel(), encoder))
+                    .map(|(pixel, encoder)| (Engine::MediaCodec(encoder), pixel))
+            }
+            candidate => open_ffmpeg(candidate, size, self.rate, self.bits),
+        }
+    }
 }
 
 /// The size pictures `shape` big are coded at: no larger than `most`
 /// either way, turned on its side for pictures taller than wide, nor than
 /// they are, their shape kept, with even sides.
 fn fitted_size(shape: (u32, u32), most: (u32, u32)) -> (u32, u32) {
-    let most = if shape.1 > shape.0 {
-        (most.1, most.0)
-    } else {
-        most
-    };
-    let (width, height) = (u64::from(shape.0.max(2)), u64::from(shape.1.max(2)));
-    let scale_width = u64::from(most.0).min(width);
-    let scale_height = u64::from(most.1).min(height);
-    let (fit_width, fit_height) = if scale_width * height <= scale_height * width {
-        (scale_width, (scale_width * height + width / 2) / width)
-    } else {
-        ((scale_height * width + height / 2) / height, scale_height)
-    };
+    let (width, height) = fit(shape, most);
     // Android's encoders all take sides that are whole macroblocks, and few others.
     let step = if cfg!(target_os = "android") { 16 } else { 2 };
-    let even = |value: u64| (u32::try_from(value).unwrap_or(u32::MAX) & !(step - 1)).max(step);
-    (even(fit_width), even(fit_height))
+    let even = |value: u32| (value & !(step - 1)).max(step);
+    (even(width), even(height))
 }
 
 /// Opens FFmpeg's `candidate` for pictures `size` big, and the pixel
@@ -507,6 +594,12 @@ fn open_ffmpeg(
             options.set("realtime", "1");
             options.set("profile", "constrained_baseline");
             options.set("prio_speed", "1");
+            false
+        }
+        #[cfg(test)]
+        "libx264" => {
+            options.set("preset", "ultrafast");
+            options.set("tune", "zerolatency");
             false
         }
         _ => false,
@@ -857,5 +950,106 @@ mod tests {
             }
             assert_eq!(decoded, 90, "{candidate}");
         }
+    }
+
+    /// The encoders to test here: this computer's, and x264.
+    fn testable() -> Vec<Candidate> {
+        let openh264 = std::env::var_os("OPENH264_LIBRARY").map(PathBuf::from);
+        let mut found = candidates(openh264.as_deref());
+        found.push(Candidate::Ffmpeg("libx264"));
+        found
+    }
+
+    /// The sizes a decoder gives of `coded`, each once in a row, and how many pictures.
+    fn decoded(coded: &[CodedPicture]) -> (Vec<(u32, u32)>, usize) {
+        let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264).unwrap();
+        let mut decoder = ffmpeg::codec::Context::new_with_codec(codec)
+            .decoder()
+            .video()
+            .unwrap();
+        let mut sizes = Vec::new();
+        let mut frame = ffmpeg::frame::Video::empty();
+        let mut take = |decoder: &mut ffmpeg::decoder::Video| {
+            while decoder.receive_frame(&mut frame).is_ok() {
+                sizes.push((frame.width(), frame.height()));
+            }
+        };
+        for picture in coded {
+            decoder
+                .send_packet(&ffmpeg::Packet::copy(&picture.data))
+                .unwrap();
+            take(&mut decoder);
+        }
+        decoder.send_eof().unwrap();
+        take(&mut decoder);
+        let count = sizes.len();
+        sizes.dedup();
+        (sizes, count)
+    }
+
+    /// Each encoder here codes the camera's own size, or the largest it
+    /// takes, and a smaller one once the bits fall, from a key picture.
+    #[test]
+    fn a_camera_goes_out_in_full_and_smaller_as_the_bits_fall() {
+        let camera = picture(0, FULL_SIZE);
+        for candidate in testable() {
+            let mut coder = PictureCoder::with(vec![candidate.clone()], 30, 15_000_000);
+            coder.set_most(FULL_SIZE);
+            let (mut coded, mut sizes) = (Vec::new(), Vec::new());
+            for number in 0..50u32 {
+                if number == 40 {
+                    coder.set_bits(400_000);
+                }
+                let time = Duration::from_millis(u64::from(number) * 1000 / 30);
+                match coder.code(&camera, time) {
+                    Ok(more) => {
+                        coded.extend(more);
+                        sizes.extend(coder.size());
+                    }
+                    Err(error) => eprintln!("{candidate}: {error}"),
+                }
+                if !coder.has_candidates() {
+                    break;
+                }
+            }
+            if !coder.has_candidates() {
+                eprintln!("{candidate}: does not open here");
+                continue;
+            }
+            coded.extend(coder.finish());
+            sizes.dedup();
+            let (given, count) = decoded(&coded);
+            eprintln!("{candidate}: {count} pictures, {given:?}");
+            assert_eq!(given, sizes, "{candidate}");
+            assert_eq!(given.last(), Some(&fitted_size(FULL_SIZE, (640, 360))));
+            assert!(given[0].0 >= 1280, "{candidate}");
+            assert_eq!(count, coded.len(), "{candidate}");
+            for picture in &coded {
+                if crate::ffi::h264_size(&picture.data).is_some() {
+                    assert!(picture.key, "{candidate}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_refuses_a_size_gets_a_smaller_one_first() {
+        let camera = (3840, 2160);
+        let none = Candidate::Ffmpeg("none");
+        let mut coder = PictureCoder::with(vec![none.clone(), none.clone()], 30, 15_000_000);
+        coder.set_most(FULL_SIZE);
+        assert_eq!(coder.size_for(1, camera), FULL_SIZE);
+        assert!(coder.make_smaller(1, camera));
+        assert_eq!(coder.size_for(1, camera), (2560, 1440));
+        assert_eq!(coder.size_for(0, camera), FULL_SIZE);
+        while coder.make_smaller(1, camera) {}
+        assert!(coder.size_for(1, camera).0 <= 480);
+        // Asked for anew, it is tried in full again.
+        coder.set_most(FULL_SIZE);
+        assert_eq!(coder.size_for(1, camera), FULL_SIZE);
+        // Until the app says, nothing gets smaller.
+        let mut usual = PictureCoder::with(vec![none], 30, 150_000);
+        assert!(!usual.make_smaller(0, camera));
+        assert_eq!(usual.size_for(0, camera), MOST_SIZE);
     }
 }

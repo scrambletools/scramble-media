@@ -218,6 +218,8 @@ pub(crate) fn spawn_video(
         filter: crate::filter::PictureFilter::default(),
         chain: Chain::default(),
         live_h264: false,
+        #[cfg(target_os = "android")]
+        phone: Phone::default(),
     };
     let thread = std::thread::Builder::new()
         .name("plaa-video".into())
@@ -273,6 +275,33 @@ pub(crate) fn live_decoder(
     }
 }
 
+/// The phone's own decoder for a call's pictures of `size`, which start
+/// with the key picture `data`, and the processor's to take over where it
+/// gives none.
+#[cfg(target_os = "android")]
+fn live_phone_decoder(data: &[u8], size: (u32, u32)) -> Option<TriedDecoder> {
+    let found = ffmpeg::codec::decoder::find_by_name("h264_mediacodec")?;
+    let mut context = ffmpeg::codec::Context::new_with_codec(found);
+    context.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
+    if !ffi::set_stream(&mut context, size, crate::h264::before_slices(data)) {
+        return None;
+    }
+    let mut decoder = context.decoder();
+    decoder.set_packet_time_base(LIVE_TIME_BASE);
+    let decoder = decoder.video().ok()?;
+    let (spare, _) = live_decoder(ffmpeg::codec::Id::H264, false).ok()?;
+    Some(TriedDecoder::on_trial(
+        decoder,
+        spare,
+        (0, 0, 0, 0),
+        |_, decodes| {
+            if !decodes {
+                eprintln!("scramble-media: the phone's own decoder did not take a call's pictures");
+            }
+        },
+    ))
+}
+
 /// Starts decoding a live source's pictures of `codec`, which come as
 /// packets timed in [`LIVE_TIME_BASE`]. Returns its packet queue, its
 /// thread, and the graphics card API it decodes on, if any.
@@ -300,6 +329,11 @@ pub(crate) fn spawn_live_video(
         filter: crate::filter::PictureFilter::default(),
         chain: Chain::default(),
         live_h264: codec == ffmpeg::codec::Id::H264,
+        #[cfg(target_os = "android")]
+        phone: Phone {
+            allowed: hardware,
+            ..Phone::default()
+        },
     };
     let thread = std::thread::Builder::new()
         .name("plaa-video".into())
@@ -607,7 +641,35 @@ struct VideoDecoder {
     /// range where the stream says no colours, as the Basic Video Profile
     /// has them; a file's keep the usual guess by size.
     live_h264: bool,
+    #[cfg(target_os = "android")]
+    phone: Phone,
 }
+
+/// The phone's own decoder in a call: it decodes what is larger than 720p,
+/// which the processor may not keep up with. It is opened again for each
+/// size, as its room for a coded picture follows that.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct Phone {
+    allowed: bool,
+    size: Option<(u32, u32)>,
+    /// The pictures it has taken and not given, and how often it is still asked.
+    holds: usize,
+    asks: u32,
+}
+
+#[cfg(target_os = "android")]
+impl Phone {
+    fn is_asked(&self) -> bool {
+        self.holds > 0 && self.asks > 0
+    }
+}
+
+/// How long it takes between asks for a picture it holds, and how often it is asked.
+#[cfg(target_os = "android")]
+const PHONE_WAIT: Duration = Duration::from_millis(4);
+#[cfg(target_os = "android")]
+const PHONE_ASKS: u32 = 25;
 
 /// The filter chain of the part playing, for picture or sound: looked up
 /// in the edit by its number once, as the part starts.
@@ -653,10 +715,25 @@ impl VideoDecoder {
     fn run(&mut self) {
         let mut scaler: Scaler = None;
         loop {
-            let item = match self.queue.get(WAIT) {
+            #[cfg(target_os = "android")]
+            let wait = if self.phone.is_asked() {
+                PHONE_WAIT
+            } else {
+                WAIT
+            };
+            #[cfg(not(target_os = "android"))]
+            let wait = WAIT;
+            let item = match self.queue.get(wait) {
                 Err(Closed) => return,
                 Ok(None) if self.shared.stopping() => return,
-                Ok(None) => continue,
+                Ok(None) => {
+                    #[cfg(target_os = "android")]
+                    if self.phone.is_asked() {
+                        self.phone.asks -= 1;
+                        self.drain(&mut scaler);
+                    }
+                    continue;
+                }
                 Ok(Some(item)) => item,
             };
             match item {
@@ -675,8 +752,15 @@ impl VideoDecoder {
                         self.last_position = None;
                         self.span = span;
                     }
+                    #[cfg(target_os = "android")]
+                    self.suit(&packet, &mut scaler);
                     if self.decoder.send_packet(&packet).is_err() {
                         continue;
+                    }
+                    #[cfg(target_os = "android")]
+                    if self.phone.size.is_some() {
+                        self.phone.holds += 1;
+                        self.phone.asks = PHONE_ASKS;
                     }
                     self.drain(&mut scaler);
                 }
@@ -709,6 +793,39 @@ impl VideoDecoder {
                 }
             }
         }
+    }
+
+    /// Changes between the phone's decoder and the processor's as a call's
+    /// pictures change size, from the key picture in `packet` on.
+    #[cfg(target_os = "android")]
+    fn suit(&mut self, packet: &ffmpeg::Packet, scaler: &mut Scaler) {
+        if !self.live_h264 || !self.phone.allowed || !packet.is_key() {
+            return;
+        }
+        let Some((data, size)) = packet
+            .data()
+            .and_then(|data| Some((data, ffi::h264_size(data)?)))
+        else {
+            return;
+        };
+        let wanted = (u64::from(size.0) * u64::from(size.1) > 1280 * 720).then_some(size);
+        if wanted == self.phone.size {
+            return;
+        }
+        let _ = self.decoder.send_eof();
+        self.drain(scaler);
+        let decoder = wanted
+            .and_then(|size| live_phone_decoder(data, size))
+            .or_else(|| {
+                let (decoder, _) = live_decoder(ffmpeg::codec::Id::H264, false).ok()?;
+                Some(TriedDecoder::trusted(decoder))
+            });
+        match decoder {
+            Some(decoder) => self.decoder = PictureDecoder::Ffmpeg(decoder),
+            None => self.decoder.flush(),
+        }
+        self.phone.size = wanted;
+        self.phone.holds = 0;
     }
 
     /// Decodes another file's packets from here on, as `setup` says, once
@@ -810,6 +927,10 @@ impl VideoDecoder {
         while self.decoder.receive_frame(&mut decoded).is_ok() {
             if self.decoder.take_fell_back() {
                 self.shared.fell_back.store(true, Ordering::Relaxed);
+            }
+            #[cfg(target_os = "android")]
+            {
+                self.phone.holds = self.phone.holds.saturating_sub(1);
             }
             let frame = std::mem::replace(&mut decoded, ffmpeg::frame::Video::empty());
             self.deliver(frame, scaler);

@@ -21,6 +21,15 @@ music. An app that shows its calls with CallKit calls `call::ready_sound`
 before CallKit gives it the sound. `Camera::is_front` tells which camera
 faces the person.
 
+A call sends 720p at most. One started with `Showing::start_up_to`, or told
+`set_most` in mid-call, sends up to the size it is given, `call::FULL_SIZE`
+for the camera's own, which is 4K at most. The camera then opens at the
+size that takes, at about 30 pictures a second. The pictures get smaller
+while the bits a second are too few (4K takes 10 Mbit/s, 1440p 5, 1080p 2.5,
+720p 1), where the encoder refuses a size, and where the computer doesn't
+keep up. `Showing::size` says what goes out. On Android the phone's own
+decoder takes over for a call's pictures larger than 720p.
+
 It grew up inside plaa as `plaa-media`, and its history came with it.
 
 ## Showing pictures

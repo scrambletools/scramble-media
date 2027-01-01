@@ -74,6 +74,20 @@ const ROOM_WAIT: Duration = Duration::from_millis(100);
 const CODED_WAIT: Duration = Duration::from_millis(20);
 const END_WAIT: Duration = Duration::from_millis(500);
 
+/// Android's name for a `level_idc`.
+fn level_named(level: u8) -> i32 {
+    match level {
+        ..=31 => 0x200,
+        32 => 0x400,
+        40 => 0x800,
+        41 => 0x1000,
+        42 => 0x2000,
+        50 => 0x4000,
+        51 => 0x8000,
+        _ => 0x10000,
+    }
+}
+
 struct Format(NonNull<c_void>);
 
 impl Format {
@@ -174,11 +188,12 @@ impl Encoder {
             (c"latency", 1),
         ];
         if strict {
-            // Constant bits, and the constrained baseline profile at level 3.1.
+            // Constant bits, and the constrained baseline profile at the lowest level for the size, 3.1 at least.
+            let level = crate::h264::level_for(size.0, size.1, rate.min(30));
             values.extend([
                 (c"bitrate-mode", 2),
                 (c"profile", 0x10000),
-                (c"level", 0x200),
+                (c"level", level_named(level.max(31))),
             ]);
         }
         let format = Format::new(&values)?;

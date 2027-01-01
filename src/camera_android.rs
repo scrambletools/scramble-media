@@ -11,6 +11,10 @@ use crate::capture::Camera;
 // `ACAMERA_LENS_FACING` and `ACAMERA_SENSOR_ORIENTATION`.
 const LENS_FACING: u32 = 0x0008_0005;
 const SENSOR_ORIENTATION: u32 = 0x000e_000e;
+// `ACAMERA_SCALER_AVAILABLE_MIN_FRAME_DURATIONS`: format, width, height and nanoseconds of each.
+const FRAME_DURATIONS: u32 = 0x000d_000b;
+/// `AIMAGE_FORMAT_YUV_420_888`, which FFmpeg's input reads.
+const YUV: i64 = 0x23;
 const FACING_FRONT: u8 = 0;
 const FACING_BACK: u8 = 1;
 
@@ -44,10 +48,12 @@ unsafe extern "C" {
     fn ACameraMetadata_free(metadata: *mut c_void);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct Placed {
     facing: Option<u8>,
     orientation: i32,
+    /// Each size, with its most pictures a second.
+    sizes: Vec<((u32, u32), f64)>,
 }
 
 /// In Android's order, by which FFmpeg's input numbers them.
@@ -62,10 +68,7 @@ fn placed() -> Vec<Placed> {
         let mut list = std::ptr::null_mut();
         if ACameraManager_getCameraIdList(manager, &mut list) == 0 && !list.is_null() {
             for index in 0..usize::try_from((*list).count).unwrap_or(0) {
-                let mut camera = Placed {
-                    facing: None,
-                    orientation: 0,
-                };
+                let mut camera = Placed::default();
                 let mut metadata = std::ptr::null_mut();
                 let id = *(*list).ids.add(index);
                 if ACameraManager_getCameraCharacteristics(manager, id, &mut metadata) == 0 {
@@ -78,11 +81,18 @@ fn placed() -> Vec<Placed> {
                         };
                         (ACameraMetadata_getConstEntry(metadata, tag, &mut entry) == 0
                             && entry.count > 0)
-                            .then_some(entry.data)
+                            .then_some((entry.data, entry.count as usize))
                     };
-                    camera.facing = entry(LENS_FACING).map(|data| *data.cast::<u8>());
+                    camera.facing = entry(LENS_FACING).map(|(data, _)| *data.cast::<u8>());
                     camera.orientation =
-                        entry(SENSOR_ORIENTATION).map_or(0, |data| *data.cast::<i32>());
+                        entry(SENSOR_ORIENTATION).map_or(0, |(data, _)| *data.cast::<i32>());
+                    if let Some((data, count)) = entry(FRAME_DURATIONS) {
+                        let data = data.cast::<i64>();
+                        camera.sizes = (0..count / 4)
+                            .map(|at| data.add(at * 4).cast::<[i64; 4]>().read_unaligned())
+                            .filter_map(speed)
+                            .collect();
+                    }
                     ACameraMetadata_free(metadata);
                 }
                 cameras.push(camera);
@@ -92,6 +102,22 @@ fn placed() -> Vec<Placed> {
         ACameraManager_delete(manager);
     }
     cameras
+}
+
+fn speed([format, width, height, nanoseconds]: [i64; 4]) -> Option<((u32, u32), f64)> {
+    (format == YUV && nanoseconds > 0).then_some((
+        (u32::try_from(width).ok()?, u32::try_from(height).ok()?),
+        1e9 / nanoseconds as f64,
+    ))
+}
+
+/// The sizes camera `id` gives, each with its most pictures a second.
+pub(crate) fn sizes(id: &str) -> Vec<((u32, u32), f64)> {
+    id.parse::<usize>()
+        .ok()
+        .and_then(|index| placed().into_iter().nth(index))
+        .map(|camera| camera.sizes)
+        .unwrap_or_default()
 }
 
 pub(crate) fn cameras() -> Vec<Camera> {
@@ -150,11 +176,8 @@ impl Upright {
         let placed = id
             .parse()
             .ok()
-            .and_then(|index: usize| placed().get(index).copied())
-            .unwrap_or(Placed {
-                facing: None,
-                orientation: 0,
-            });
+            .and_then(|index: usize| placed().into_iter().nth(index))
+            .unwrap_or_default();
         let mut upright = Self {
             placed,
             turns: 0,
