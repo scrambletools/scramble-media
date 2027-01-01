@@ -709,6 +709,10 @@ mod tests {
     /// silent device comes out as the tone, in time.
     #[test]
     fn a_call_hears_what_was_said() {
+        if !crate::sleeps_in_time() {
+            eprintln!("skipped: a call's sound can't be sent in time here");
+            return;
+        }
         let opened = Arc::new(Mutex::new(Vec::new()));
         let copied = Arc::new(Mutex::new(Vec::<f32>::new()));
         let hearing = hear_silently(&opened, &copied);
@@ -740,6 +744,10 @@ mod tests {
     /// on through the new one after a short gap.
     #[test]
     fn a_lost_output_is_opened_again() {
+        if !crate::sleeps_in_time() {
+            eprintln!("skipped: a call's sound can't be sent in time here");
+            return;
+        }
         let opened = Arc::new(Mutex::new(Vec::new()));
         let copied = Arc::new(Mutex::new(Vec::<f32>::new()));
         let hearing = hear_silently(&opened, &copied);

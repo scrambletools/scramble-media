@@ -963,16 +963,7 @@ mod tests {
             }
         };
         for _ in 0..5 {
-            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
-            // SAFETY: an NV12 buffer of the session's size, made here and
-            // released as it drops.
-            let pixels = unsafe {
-                let status =
-                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
-                assert_eq!(status, 0);
-                CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"))
-            };
-            coder.code(&pixels, Instant::now());
+            coder.code(&filled(1280, 720, 100), Instant::now());
         }
         // SAFETY: the session lives until the coder drops.
         unsafe {
@@ -1008,16 +999,10 @@ mod tests {
         };
         // Pictures 15 a second, half the rate the session expects, for 3 seconds.
         for index in 0..45u64 {
-            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
-            // SAFETY: an NV12 buffer of the session's size, made here and
-            // released as it drops.
-            let pixels = unsafe {
-                let status =
-                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
-                assert_eq!(status, 0);
-                CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"))
-            };
-            coder.code(&pixels, base + Duration::from_millis(index * 1000 / 15));
+            coder.code(
+                &filled(1280, 720, 100),
+                base + Duration::from_millis(index * 1000 / 15),
+            );
         }
         // SAFETY: the session lives until the coder drops.
         unsafe {
@@ -1175,23 +1160,17 @@ mod tests {
             }
         };
         for _ in 0..5 {
-            let mut pixels: *mut CVPixelBuffer = ptr::null_mut();
-            // SAFETY: an NV12 buffer of the session's size, made here and
-            // released as it drops, marked with a matrix of Core Video's.
-            let pixels = unsafe {
-                let status =
-                    CVPixelBufferCreate(None, 1280, 720, NV12, None, NonNull::from(&mut pixels));
-                assert_eq!(status, 0);
-                let pixels = CFRetained::from_raw(NonNull::new(pixels).expect("a pixel buffer"));
-                if let Some(matrix) = matrix {
+            let pixels = filled(1280, 720, 100);
+            if let Some(matrix) = matrix {
+                // SAFETY: Core Video's key and a value of its type.
+                unsafe {
                     pixels.set_attachment(
                         kCVImageBufferYCbCrMatrixKey,
                         matrix,
                         CVAttachmentMode::ShouldPropagate,
                     );
                 }
-                pixels
-            };
+            }
             coder.code(&pixels, Instant::now());
         }
         // SAFETY: the session lives until the coder drops.

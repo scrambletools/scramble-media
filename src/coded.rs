@@ -1087,6 +1087,7 @@ mod tests {
         let run = |most: Option<usize>| {
             let mut coder = open().expect("it opened before");
             coder.most = most;
+            let start = Instant::now();
             let mut steps = vec![coder.code(&noise(1, 320, 180))];
             for _ in 0..10 {
                 std::thread::sleep(coder.frame);
@@ -1097,19 +1098,20 @@ mod tests {
                 .iter()
                 .map(|step| step.iter().map(|(unit, key)| (unit.len(), *key)).collect())
                 .collect();
-            (steps.concat(), sizes)
+            // The first key picture, and one for each second it took.
+            let keys = 1 + (start.elapsed() + coder.frame).as_secs() as usize;
+            (steps.concat(), sizes, keys)
         };
         // With no most, the encoder makes no key picture of its own after the first.
-        let (control, control_sizes) = run(None);
-        assert_eq!(
-            control.iter().filter(|(_, key)| *key).count(),
-            1,
+        let (control, control_sizes, keys) = run(None);
+        assert!(
+            (1..=keys).contains(&control.iter().filter(|(_, key)| *key).count()),
             "{control_sizes:?}"
         );
         // Room for a plain key picture, not for one of noise: the noise goes, and the pictures
         // the encoder held until then, and the next picture coded is a key.
         let most = key_size * 4;
-        let (units, sizes) = run(Some(most));
+        let (units, sizes, _) = run(Some(most));
         assert!(
             units.first().is_some_and(|(_, key)| *key),
             "the next picture went as no key: {sizes:?}"

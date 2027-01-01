@@ -69,6 +69,27 @@ pub fn init() {
     });
 }
 
+/// Whether this computer's short sleeps end about in time, as a test in
+/// real time needs: a virtual Mac's last several times what was asked.
+#[cfg(test)]
+pub(crate) fn sleeps_in_time() -> bool {
+    use std::time::{Duration, Instant};
+    let asked = Duration::from_millis(5);
+    let mut slept: Vec<Duration> = (0..21)
+        .map(|_| {
+            let start = Instant::now();
+            std::thread::sleep(asked);
+            start.elapsed()
+        })
+        .collect();
+    slept.sort();
+    let in_time = slept[10] < asked * 2;
+    if !in_time {
+        eprintln!("this computer's sleeps of {asked:?} last {:?}", slept[10]);
+    }
+    in_time
+}
+
 /// libass's version, such as "0.17.3", where it is there to draw ASS
 /// subtitles, for `--version`.
 pub fn libass_version() -> Option<String> {

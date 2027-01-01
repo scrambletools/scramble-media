@@ -41,15 +41,8 @@ jobs:
         run: |
           export PKG_CONFIG_PATH=$HOME/ffmpeg/lib/pkgconfig DYLD_LIBRARY_PATH=$HOME/ffmpeg/lib
           export LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib
-          # Left out: tests that need a fast Mac's sound and video, and one that needs FFmpeg's GPL filters.
-          cargo test --lib -- \
-            --skip a_call_hears_what_was_said \
-            --skip a_lost_output_is_opened_again \
-            --skip a_call_is_coded_in_constrained_baseline \
-            --skip a_calls_h264_says_its_cameras_colours \
-            --skip a_camera_goes_out_coded \
-            --skip an_h264_picture_too_large_is_left_out_and_the_next_is_a_key \
-            --skip filters_that_change_frames_run
+          # Left out: a test of FFmpeg's GPL filters.
+          cargo test --lib -- --skip filters_that_change_frames_run
 
   iphone:
     runs-on: macos-26

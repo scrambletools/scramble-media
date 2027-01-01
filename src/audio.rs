@@ -557,6 +557,19 @@ fn open_kept<K: 'static>(
 /// How much sound the silent output takes at a time.
 const SILENT_PERIOD: Duration = Duration::from_millis(10);
 
+/// The most the silent output catches up on after a late sleep.
+const SILENT_BEHIND: Duration = Duration::from_millis(200);
+
+/// When the period after the one due at `due` is due, seen at `now`.
+fn next_period(due: Instant, now: Instant) -> Instant {
+    let next = due + SILENT_PERIOD;
+    if now.saturating_duration_since(next) > SILENT_BEHIND {
+        now
+    } else {
+        next
+    }
+}
+
 impl Output {
     /// Opens output device `device`, by its id, or the system's default
     /// when it is none or gone, at its own rate and channels. A device
@@ -681,12 +694,9 @@ impl Output {
                     let mut next = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         shared.fill(&mut out, Duration::ZERO);
-                        next += SILENT_PERIOD;
-                        match next.checked_duration_since(Instant::now()) {
-                            Some(wait) => std::thread::sleep(wait),
-                            // Fallen behind: from now on.
-                            None => next = Instant::now(),
-                        }
+                        let now = Instant::now();
+                        next = next_period(next, now);
+                        std::thread::sleep(next.saturating_duration_since(now));
                     }
                 })
                 .ok()
@@ -759,6 +769,30 @@ mod tests {
             rate: 1000,
             channels: 2,
         }
+    }
+
+    /// Periods the silent output plays in a second of sleeps each `late`.
+    fn periods_in_a_second(late: Duration) -> u32 {
+        let start = Instant::now();
+        let (mut now, mut due, mut periods) = (start, start, 0);
+        while now < start + Duration::from_secs(1) {
+            periods += 1;
+            due = next_period(due, now);
+            if due > now {
+                now = due + late;
+            }
+        }
+        periods
+    }
+
+    #[test]
+    fn a_silent_output_keeps_time_though_sleeps_run_late() {
+        for late in [0, 1, 15, 40, 150] {
+            let periods = periods_in_a_second(Duration::from_millis(late));
+            assert!((80..=101).contains(&periods), "{periods} at {late} ms late");
+        }
+        // Later than it catches up on, as after a stall: it goes on from there.
+        assert!(periods_in_a_second(Duration::from_millis(400)) < 10);
     }
 
     #[test]
