@@ -1,4 +1,6 @@
 //! Ends a ring on the main thread as a call's sound starts, over and over, in an app in a simulator.
+#![allow(unsafe_code)]
+
 #[cfg(not(target_os = "ios"))]
 fn main() {}
 
