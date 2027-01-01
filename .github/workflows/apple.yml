@@ -3,7 +3,7 @@ name: Apple
 on:
   push:
     branches: [main, apple-encryption]
-    paths: ["apple/**", ".github/workflows/apple.yml"]
+    paths: ["apple/**", "src/camera_avf.rs", "src/camera_macos.rs", "src/listening_ios.rs", ".github/workflows/apple.yml"]
   workflow_dispatch:
 
 permissions:
@@ -85,3 +85,22 @@ jobs:
           curl -sSf "$address" >sent
           xcrun simctl spawn "$phone" "$PWD/programs/copy" "$address" "$PWD/web"
           cmp sent web
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          components: clippy
+      - name: The kit on it
+        run: |
+          sdk=${{ matrix.sdk }}; target=aarch64-apple-ios; [ $sdk = iphoneos ] || target+=-sim
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0 FFMPEG_DIR=$HOME/ffmpeg
+          export LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib
+          export "BINDGEN_EXTRA_CLANG_ARGS_${target//-/_}=-isysroot $(xcrun --sdk $sdk --show-sdk-path)"
+          cargo clippy --lib --tests --target $target -- -D warnings
+          [ $sdk = iphonesimulator ] || exit 0
+          flags=-Clink-arg=-L$HOME/ffmpeg/lib
+          for part in -lbz2 -lc++ -ldav1d -liconv -lopus -lz "-framework AudioToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework Security" "-framework VideoToolbox"; do
+            for word in $part; do flags+=" -Clink-arg=$word"; done
+          done
+          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS=$flags
+          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted"
+          cargo test --lib --target $target listening
