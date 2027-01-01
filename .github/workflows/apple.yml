@@ -69,7 +69,7 @@ jobs:
           cargo clippy --lib --tests --target $target -- -D warnings
           [ $sdk = iphonesimulator ] || exit 0
           flags=-Clink-arg=-L$HOME/ffmpeg/lib
-          for part in -lbz2 -lc++ -liconv -lopus -lz "-framework AudioToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework Security" "-framework VideoToolbox"; do
+          for part in -lbz2 -lc++ -ldav1d -liconv -lopus -lz "-framework AudioToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework Security" "-framework VideoToolbox"; do
             for word in $part; do flags+=" -Clink-arg=$word"; done
           done
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS=$flags
