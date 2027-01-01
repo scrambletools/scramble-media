@@ -93,7 +93,7 @@ impl Drop for Speaking {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            crate::audio::close_in_time(thread, "the call's microphone");
         }
     }
 }
