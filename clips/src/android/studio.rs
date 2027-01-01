@@ -320,7 +320,7 @@ fn film(
     let mut painter = Painter::new(size, Some(side as i32), shared).ok_or(Error::Unavailable)?;
     let mut screen =
         Screen::new(painter.drawing.texture, (width, height)).ok_or(Error::Unavailable)?;
-    let mut feed = Feed::open(camera, screen.window().ok_or(Error::Unavailable)?)?;
+    let mut feed = Feed::open(camera, screen.window().ok_or(Error::Unavailable)?, false)?;
     let (asked, mut started) = (Instant::now(), Some(started));
     let mut came = false;
     while feed.goes_on(came) && !shared.is_over() {
