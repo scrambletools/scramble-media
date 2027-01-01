@@ -3,7 +3,7 @@ name: Apple
 on:
   push:
     branches: [main, apple-encryption]
-    paths: ["apple/**", "src/camera_avf.rs", "src/camera_macos.rs", "src/listening_ios.rs", ".github/workflows/apple.yml"]
+    paths: ["apple/**", "src/camera_avf.rs", "src/camera_macos.rs", "src/*_ios.rs", ".github/workflows/apple.yml"]
   workflow_dispatch:
 
 permissions:
@@ -103,4 +103,4 @@ jobs:
           done
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS=$flags
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted"
-          cargo test --lib --target $target listening
+          cargo test --lib --target $target -- --test-threads=1 input_ios listening

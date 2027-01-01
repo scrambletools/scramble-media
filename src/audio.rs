@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -37,6 +38,10 @@ pub(crate) fn period_frames(period: Duration, rate: u32) -> u32 {
 /// it. A sound server that never answers, as macOS's coreaudiod at times
 /// does, would otherwise hold playback up for good.
 const OPEN_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the drop of an open device holds up its caller, such as an
+/// app's window.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// Just under full scale, the loudest sample a 24-bit device can take.
 const LOUDEST: f32 = 1.0 - f32::EPSILON / 2.0;
@@ -449,7 +454,7 @@ enum Sink {
     /// playing it: for when no device opens, so playback goes on silently.
     Silent {
         stop: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
+        thread: Option<JoinHandle<()>>,
     },
 }
 
@@ -464,11 +469,28 @@ impl Drop for Sink {
     }
 }
 
+/// Waits for `thread` to close its device, or leaves it to that by itself
+/// once `CLOSE_WAIT` is over.
+pub(crate) fn close_in_time(thread: JoinHandle<()>, what: &str) {
+    let until = Instant::now() + CLOSE_WAIT;
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            eprintln!(
+                "scramble-media: {what} is slow to close, so nothing waits for it any longer"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = thread.join();
+}
+
 /// A thread holding what it opened, such as a device's stream, until
-/// this is dropped, which closes it before the drop returns.
+/// this is dropped, which closes it before the drop returns, unless the
+/// system takes longer than `CLOSE_WAIT`.
 struct Keeper {
     stop: Option<mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Keeper {
@@ -476,7 +498,7 @@ impl Drop for Keeper {
         // The thread's wait ends as the sender goes.
         drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            close_in_time(thread, "a sound output");
         }
     }
 }
@@ -958,6 +980,30 @@ mod tests {
         assert!(!closed.load(Ordering::Acquire));
         drop(keeper);
         assert!(closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_device_that_does_not_close_holds_nobody_up_for_long() {
+        struct Stuck(mpsc::Receiver<()>);
+        impl Drop for Stuck {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+        static UNANSWERED: AtomicIsize = AtomicIsize::new(0);
+        let (release, stuck) = mpsc::channel();
+        let (_, keeper) = open_kept(Duration::from_secs(5), &UNANSWERED, move || {
+            Ok((Stuck(stuck), Arc::new(shared())))
+        })
+        .unwrap();
+        let (ended, gone) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(keeper);
+            let _ = ended.send(());
+        });
+        assert!(gone.recv_timeout(CLOSE_WAIT / 2).is_err());
+        assert!(gone.recv_timeout(Duration::from_secs(10)).is_ok());
+        drop(release);
     }
 
     #[test]

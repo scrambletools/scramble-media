@@ -21,6 +21,8 @@ pub mod filter;
 pub mod frame;
 pub mod h264;
 pub mod info;
+#[cfg(target_os = "ios")]
+mod input_ios;
 mod inputs;
 mod lanes;
 mod layer;

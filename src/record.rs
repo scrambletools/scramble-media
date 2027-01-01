@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "ios"))]
+use cpal::traits::StreamTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
 use ffmpeg_next as ffmpeg;
 
 use crate::export::{self, ExportError, Output, Sound};
@@ -420,7 +422,7 @@ impl Drop for Microphone {
         self.ended();
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(input) = self.input.take() {
-            let _ = input.join();
+            crate::audio::close_in_time(input, "a microphone");
         }
     }
 }
@@ -483,12 +485,17 @@ impl SoundTap {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
+type Stream = cpal::Stream;
+#[cfg(target_os = "ios")]
+type Stream = crate::input_ios::Input;
+
 /// Opens an input stream from `device`, or the default one: the stream,
 /// what it shares, and the device's name.
 fn open_stream(
     device: Option<&str>,
     #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] period: Duration,
-) -> Result<(cpal::Stream, Arc<Shared>, String), String> {
+) -> Result<(Stream, Arc<Shared>, String), String> {
     let host = cpal::default_host();
     fn find(mut devices: impl Iterator<Item = cpal::Device>, wanted: &str) -> Option<cpal::Device> {
         devices.find(|candidate| candidate.id().is_ok_and(|id| id.to_string() == wanted))
@@ -542,25 +549,50 @@ fn open_stream(
         leveled: AtomicBool::new(false),
         lost: AtomicBool::new(false),
     });
-    let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, config, &shared),
-        cpal::SampleFormat::F64 => build::<f64>(&device, config, &shared),
-        cpal::SampleFormat::I8 => build::<i8>(&device, config, &shared),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config, &shared),
-        cpal::SampleFormat::I24 => build::<cpal::I24>(&device, config, &shared),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config, &shared),
-        cpal::SampleFormat::I64 => build::<i64>(&device, config, &shared),
-        cpal::SampleFormat::U8 => build::<u8>(&device, config, &shared),
-        cpal::SampleFormat::U16 => build::<u16>(&device, config, &shared),
-        cpal::SampleFormat::U24 => build::<cpal::U24>(&device, config, &shared),
-        cpal::SampleFormat::U32 => build::<u32>(&device, config, &shared),
-        cpal::SampleFormat::U64 => build::<u64>(&device, config, &shared),
-        other => return Err(format!("unsupported sample format {other}")),
-    }?;
-    stream.play().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "ios")]
+    let stream = {
+        let (taking, lost) = (shared.clone(), shared.clone());
+        Stream::start(
+            (shared.rate, shared.channels),
+            move |samples| taking.take(samples),
+            move |why| {
+                eprintln!("plaa: sound input: {why}");
+                lost.lost.store(true, Ordering::Relaxed);
+            },
+        )?
+    };
+    #[cfg(not(target_os = "ios"))]
+    let stream = opened(&device, config, supported.sample_format(), &shared)?;
     Ok((stream, shared, name))
 }
 
+#[cfg(not(target_os = "ios"))]
+fn opened(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    shared: &Arc<Shared>,
+) -> Result<Stream, String> {
+    let stream = match format {
+        cpal::SampleFormat::F32 => build::<f32>(device, config, shared),
+        cpal::SampleFormat::F64 => build::<f64>(device, config, shared),
+        cpal::SampleFormat::I8 => build::<i8>(device, config, shared),
+        cpal::SampleFormat::I16 => build::<i16>(device, config, shared),
+        cpal::SampleFormat::I24 => build::<cpal::I24>(device, config, shared),
+        cpal::SampleFormat::I32 => build::<i32>(device, config, shared),
+        cpal::SampleFormat::I64 => build::<i64>(device, config, shared),
+        cpal::SampleFormat::U8 => build::<u8>(device, config, shared),
+        cpal::SampleFormat::U16 => build::<u16>(device, config, shared),
+        cpal::SampleFormat::U24 => build::<cpal::U24>(device, config, shared),
+        cpal::SampleFormat::U32 => build::<u32>(device, config, shared),
+        cpal::SampleFormat::U64 => build::<u64>(device, config, shared),
+        other => return Err(format!("unsupported sample format {other}")),
+    }?;
+    stream.play().map_err(|error| error.to_string())?;
+    Ok(stream)
+}
+
+#[cfg(not(target_os = "ios"))]
 fn build<T: cpal::SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,

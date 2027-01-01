@@ -295,7 +295,7 @@ impl Drop for Hearing {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            crate::audio::close_in_time(thread, "the call's sound");
         }
     }
 }
