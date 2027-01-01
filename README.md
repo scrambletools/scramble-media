@@ -58,11 +58,16 @@ studio.finish()?;
 `video_fits` allows. The app asks for the camera and the microphone first,
 and declares them where its system wants that.
 
+`Camera` shows the camera without recording it. On Android it is off while
+the app is off the screen, and comes back by itself, also after another app
+has used the camera.
+
 `is_recording` says whether there is something to `finish`. On Android and
 Linux a recording ends by itself when the camera is unplugged or another app
-takes it, and `finish` still keeps what there is. A headset may come and go
-while the microphone records. On an iPhone, other apps are told that they may
-play again once a recording with the microphone is over.
+takes it, and on Android also when the app leaves the screen without a
+foreground service. `finish` still keeps what there is. A headset may come
+and go while the microphone records. On an iPhone, other apps are told that
+they may play again once a recording with the microphone is over.
 
 ## Building
 

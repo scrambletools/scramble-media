@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
@@ -43,6 +44,13 @@ struct SessionEvents {
     active: extern "C" fn(*const c_void, Pointer),
 }
 
+#[repr(C)]
+struct CameraEvents {
+    context: *const c_void,
+    free: extern "C" fn(*const c_void, *const c_char),
+    taken: extern "C" fn(*const c_void, *const c_char),
+}
+
 #[link(name = "camera2ndk")]
 unsafe extern "C" {
     fn ACameraManager_create() -> Pointer;
@@ -53,6 +61,10 @@ unsafe extern "C" {
         manager: Pointer,
         id: *const c_char,
         about: *mut Pointer,
+    ) -> c_int;
+    fn ACameraManager_registerAvailabilityCallback(
+        manager: Pointer,
+        events: *const CameraEvents,
     ) -> c_int;
     fn ACameraMetadata_getConstEntry(about: Pointer, tag: u32, entry: *mut Entry) -> c_int;
     fn ACameraMetadata_free(about: Pointer);
@@ -104,6 +116,7 @@ const FOR_THE_CHIP: i32 = 0x22;
 const YUV_420_888: i32 = 0x23;
 /// A camera that gives nothing for so long is opened again.
 const STALL: Duration = Duration::from_secs(3);
+const LOOK: Duration = Duration::from_millis(500);
 
 pub struct Placed {
     id: CString,
@@ -399,42 +412,97 @@ fn picture(image: &Image, quarters: u8, mirrored: bool) -> Option<Picture> {
     yuv.upright(quarters, mirrored)
 }
 
+static FREE: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
+extern "C" fn freed(_context: *const c_void, id: *const c_char) {
+    // SAFETY: the system gives a name that ends with a zero.
+    let id = unsafe { CStr::from_ptr(id) }.to_owned();
+    let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !free.contains(&id) {
+        free.push(id);
+    }
+}
+
+extern "C" fn taken(_context: *const c_void, id: *const c_char) {
+    // SAFETY: the system gives a name that ends with a zero.
+    let id = unsafe { CStr::from_ptr(id) };
+    let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
+    free.retain(|one| one.as_c_str() != id);
+}
+
+/// Opening a camera that another app uses would take it away from that app.
+fn is_free(id: &CStr) -> bool {
+    static IS_HEARD: OnceLock<bool> = OnceLock::new();
+    let is_heard = IS_HEARD.get_or_init(|| {
+        let Some(manager) = Manager::new() else {
+            return false;
+        };
+        let events = CameraEvents {
+            context: null(),
+            free: freed,
+            taken,
+        };
+        // SAFETY: the system copies the events, and the manager stays as long as the process.
+        let status = unsafe { ACameraManager_registerAvailabilityCallback(manager.0, &events) };
+        // Android 11 and older tell nothing before the manager is asked for something.
+        manager.cameras();
+        std::mem::forget(manager);
+        status == 0
+    });
+    let free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
+    !is_heard || free.iter().any(|one| one.as_c_str() == id)
+}
+
 pub struct Feed {
     running: Option<Running>,
     window: NativeWindow,
     pub camera: Placed,
     pub screen: u8,
+    comes_back: bool,
     looked: Instant,
     last: Instant,
 }
 
 impl Feed {
-    pub fn open(camera: Placed, window: NativeWindow) -> Result<Self> {
+    /// With `comes_back` it opens the camera again after another app has used it or this one was off the screen.
+    pub fn open(camera: Placed, window: NativeWindow, comes_back: bool) -> Result<Self> {
         Ok(Self {
             running: Some(Running::start(&camera, &window)?),
             window,
             screen: camera.screen(),
             camera,
+            comes_back,
             looked: Instant::now(),
             last: Instant::now(),
         })
     }
 
-    /// False once another app or the system has taken the camera. `came` says whether there was a picture just now.
+    /// Whether the camera is on. `came` says whether there was a picture just now.
     pub fn goes_on(&mut self, came: bool) -> bool {
+        let looks = self.looked.elapsed() > LOOK;
+        if looks {
+            (self.screen, self.looked) = (self.camera.screen(), Instant::now());
+        }
         if came {
             self.last = Instant::now();
-        } else if self.last.elapsed() > STALL {
-            self.running = None;
+        }
+        let opens = match &self.running {
+            Some(running) => {
+                let is_gone = running.is_gone.load(Ordering::Relaxed);
+                let is_lost = is_gone || looks && !java::is_shown();
+                let is_stalled = self.last.elapsed() > STALL;
+                if is_lost || is_stalled {
+                    self.running = None;
+                }
+                is_stalled && !is_lost
+            }
+            None => looks && self.comes_back && java::is_shown() && is_free(&self.camera.id),
+        };
+        if opens {
             self.running = Running::start(&self.camera, &self.window).ok();
             self.last = Instant::now();
         }
-        if self.looked.elapsed() > Duration::from_millis(500) {
-            (self.screen, self.looked) = (self.camera.screen(), Instant::now());
-        }
-        self.running
-            .as_ref()
-            .is_some_and(|running| !running.is_gone.load(Ordering::Relaxed))
+        self.running.is_some()
     }
 }
 
@@ -446,7 +514,7 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
         let reader = ImageReader::new(size.0, size.1, ImageFormat::YUV_420_888, 3)
             .map_err(|_| Error::Unavailable)?;
         let window = reader.window().map_err(|_| Error::Unavailable)?;
-        Ok((Feed::open(camera, window)?, reader))
+        Ok((Feed::open(camera, window, true)?, reader))
     };
     let (mut feed, reader) = match open() {
         Ok(open) => open,
@@ -458,7 +526,12 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
     let _ = started.send(Ok(()));
 
     let mut came = false;
-    while !frames.has_ended() && feed.goes_on(came) {
+    while !frames.has_ended() {
+        if !feed.goes_on(came) {
+            came = false;
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let image = reader.acquire_latest_image();
         came = matches!(image, Ok(AcquireResult::Image(_)));
         let Ok(AcquireResult::Image(image)) = image else {
@@ -470,5 +543,4 @@ pub fn run(front: bool, side: u32, frames: &Frames, started: &Sender<Result<()>>
             frames.give(shrunk(picture, side));
         }
     }
-    frames.end();
 }

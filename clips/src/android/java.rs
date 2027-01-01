@@ -47,6 +47,26 @@ pub fn allowed(permission: &str) -> bool {
     granted == Some(0)
 }
 
+/// Whether the app is on the screen, or has a foreground service.
+pub fn is_shown() -> bool {
+    const VISIBLE: i32 = 200;
+    let importance = with(|env, _| {
+        let state = env.new_object(
+            "android/app/ActivityManager$RunningAppProcessInfo",
+            "()V",
+            &[],
+        )?;
+        env.call_static_method(
+            "android/app/ActivityManager",
+            "getMyMemoryState",
+            "(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
+            &[JValue::from(&state)],
+        )?;
+        env.get_field(&state, "importance", "I")?.i()
+    });
+    importance.is_none_or(|importance| importance <= VISIBLE)
+}
+
 /// The quarters by which the screen is turned.
 pub fn screen_turned() -> u8 {
     let turned = with(|env, context| {
