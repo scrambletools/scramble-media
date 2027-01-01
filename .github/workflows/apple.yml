@@ -1,0 +1,94 @@
+name: Apple
+
+on:
+  push:
+    branches: [main, apple-encryption]
+    paths: ["apple/**", ".github/workflows/apple.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          brew install --quiet coreutils ffmpeg meson nasm ninja pkgconf srt
+          apple/ffmpeg.sh macos-${{ matrix.arch }} ~/ffmpeg dav1d opus srt
+      - run: |
+          apple/check-encryption.sh ~/ffmpeg
+          for library in ~/ffmpeg/lib/lib*.dylib; do [ "$(lipo -archs "$library")" = ${{ matrix.arch }} ]; done
+          nm -u ~/ffmpeg/lib/*.dylib | grep -E "_CC|_SSL|_Sec" | sort | uniq -c
+      - if: matrix.arch == 'arm64'
+        run: apple/tests/others.sh ~/ffmpeg
+      - if: ${{ !cancelled() }}
+        uses: dtolnay/rust-toolchain@stable
+      - if: ${{ !cancelled() && matrix.arch == 'arm64' }}
+        run: |
+          export PKG_CONFIG_PATH=$HOME/ffmpeg/lib/pkgconfig DYLD_LIBRARY_PATH=$HOME/ffmpeg/lib
+          export LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib
+          # Left out: tests that need a fast Mac's sound and video, and one that needs FFmpeg's GPL filters.
+          cargo test --lib -- \
+            --skip a_call_hears_what_was_said \
+            --skip a_lost_output_is_opened_again \
+            --skip a_call_is_coded_in_constrained_baseline \
+            --skip a_calls_h264_says_its_cameras_colours \
+            --skip a_camera_goes_out_coded \
+            --skip an_h264_picture_too_large_is_left_out_and_the_next_is_a_key \
+            --skip filters_that_change_frames_run
+
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [iphoneos, iphonesimulator]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: What Apple's headers have
+        run: |
+          root=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)/System/Library/Frameworks/Security.framework
+          grep -rn -B3 -A12 "SecIdentityCreate" "$root/Headers" || echo "no SecIdentityCreate in the headers"
+          grep -c "SecIdentityCreate" "$root/Security.tbd" || true
+          grep -rn "kSecImportToMemoryOnly" "$root/Headers" || true
+      - run: |
+          brew install --quiet meson ninja pkgconf
+          apple/ffmpeg.sh ${{ matrix.sdk }} ~/ffmpeg dav1d opus
+      - name: Programs on it
+        run: |
+          sdk=${{ matrix.sdk }}; target=arm64-apple-ios17.0; [ $sdk = iphoneos ] || target+=-simulator
+          mkdir -p programs
+          for program in ciphers copy; do
+            xcrun --sdk $sdk clang -target $target -I"$HOME/ffmpeg/include" apple/tests/$program.c -o programs/$program \
+              $(PKG_CONFIG_LIBDIR=$HOME/ffmpeg/lib/pkgconfig pkg-config --static --libs libavformat) -framework CoreServices
+          done
+          apple/check-encryption.sh programs
+          nm -u programs/copy | grep -E "_CC|_SSL|_Sec" | sort -u
+      - if: matrix.sdk == 'iphonesimulator'
+        name: In the simulator
+        run: |
+          phone=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcrun simctl boot "$phone"; xcrun simctl bootstatus "$phone"
+          [ "$(xcrun simctl spawn "$phone" "$PWD/programs/ciphers")" = bc0bf49cfbb8b02d32019bba8261b350 ]
+          address=https://raw.githubusercontent.com/scrambletools/scramble-media/main/README.md
+          curl -sSf "$address" >sent
+          xcrun simctl spawn "$phone" "$PWD/programs/copy" "$address" "$PWD/web"
+          cmp sent web

@@ -1,0 +1,195 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4933de2..7db66a1 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -272,7 +272,7 @@ if (NOT USE_ENCLIB)
+ endif()
+ 
+ set(USE_ENCLIB "${USE_ENCLIB}" CACHE STRING "The crypto library that SRT uses")
+-set_property(CACHE USE_ENCLIB PROPERTY STRINGS "openssl" "openssl-evp" "gnutls" "mbedtls" "botan")
++set_property(CACHE USE_ENCLIB PROPERTY STRINGS "openssl" "openssl-evp" "gnutls" "mbedtls" "commoncrypto" "botan")
+ 
+ # Make sure DLLs and executables go to the same path regardless of subdirectory
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+@@ -410,6 +410,8 @@ if (ENABLE_ENCRYPTION)
+ 				set(SRT_LIBS_PRIVATE ${SRT_LIBS_PRIVATE} "-l${LIB}")
+ 			endif()
+ 		endforeach()
++	elseif ("${USE_ENCLIB}" STREQUAL "commoncrypto")
++		add_definitions(-DUSE_COMMONCRYPTO=1)
+ 	elseif ("${USE_ENCLIB}" STREQUAL "openssl-evp")
+ 		# Openssl-EVP requires CRYSPR2
+ 		add_definitions(-DUSE_OPENSSL_EVP=1 -DCRYSPR2)
+diff --git a/haicrypt/cryspr-commoncrypto.c b/haicrypt/cryspr-commoncrypto.c
+new file mode 100644
+index 0000000..c5b6310
+--- /dev/null
++++ b/haicrypt/cryspr-commoncrypto.c
+@@ -0,0 +1,90 @@
++/*
++ * SRT - Secure, Reliable, Transport
++ * Copyright (c) 2026 Scramble Tools LLC
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++#include "hcrypt.h"
++
++#include <string.h>
++
++#include <CommonCrypto/CommonCryptor.h>
++#include <CommonCrypto/CommonKeyDerivation.h>
++#include <CommonCrypto/CommonRandom.h>
++
++static int crysprCommonCrypto_Prng(unsigned char *rn, int len)
++{
++    return CCRandomGenerateBytes(rn, (size_t)len) == kCCSuccess ? 0 : -1;
++}
++
++static int crysprCommonCrypto_AES_SetKey(int cipher_type, bool bEncrypt,
++        const unsigned char *kstr, size_t kstr_len, CRYSPR_AESCTX *aes_key)
++{
++    (void)cipher_type;
++    (void)bEncrypt;
++
++    if (kstr_len != 16 && kstr_len != 24 && kstr_len != 32) {
++        HCRYPT_LOG(LOG_ERR, "%s", "AES key of a bad length\n");
++        return -1;
++    }
++    memcpy(aes_key->key, kstr, kstr_len);
++    aes_key->key_len = kstr_len;
++    return 0;
++}
++
++/* Used to wrap keys, which come in whole blocks. */
++static int crysprCommonCrypto_AES_EcbCipher(bool bEncrypt, CRYSPR_AESCTX *aes_key,
++        const unsigned char *indata, size_t inlen, unsigned char *out_txt, size_t *outlen)
++{
++    size_t done = 0;
++
++    if (CCCrypt(bEncrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode,
++                aes_key->key, aes_key->key_len, NULL, indata, inlen, out_txt, inlen, &done) != kCCSuccess)
++        return -1;
++    if (outlen != NULL) *outlen = done;
++    return 0;
++}
++
++static int crysprCommonCrypto_AES_CtrCipher(bool bEncrypt, CRYSPR_AESCTX *aes_key, unsigned char *iv,
++        const unsigned char *indata, size_t inlen, unsigned char *out_txt)
++{
++    CCCryptorRef cryptor = NULL;
++    CCCryptorStatus status;
++    size_t done = 0;
++    (void)bEncrypt;
++
++    status = CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding,
++            iv, aes_key->key, aes_key->key_len, NULL, 0, 0, kCCModeOptionCTR_BE, &cryptor);
++    if (status == kCCSuccess)
++        status = CCCryptorUpdate(cryptor, indata, inlen, out_txt, inlen, &done);
++    if (cryptor != NULL)
++        CCCryptorRelease(cryptor);
++    return status == kCCSuccess && done == inlen ? 0 : -1;
++}
++
++static int crysprCommonCrypto_KmPbkdf2(CRYSPR_cb *cryspr_cb, char *passwd, size_t passwd_len,
++        unsigned char *salt, size_t salt_len, int itr, size_t key_len, unsigned char *out)
++{
++    (void)cryspr_cb;
++
++    return CCKeyDerivationPBKDF(kCCPBKDF2, passwd, passwd_len, salt, salt_len,
++            kCCPRFHmacAlgSHA1, (unsigned)itr, out, key_len) == kCCSuccess ? 0 : -1;
++}
++
++static CRYSPR_methods crysprCommonCrypto_methods;
++
++CRYSPR_methods *crysprCommonCrypto(void)
++{
++    if (NULL == crysprCommonCrypto_methods.open) {
++        crysprInit(&crysprCommonCrypto_methods);
++        crysprCommonCrypto_methods.prng           = crysprCommonCrypto_Prng;
++        crysprCommonCrypto_methods.aes_set_key    = crysprCommonCrypto_AES_SetKey;
++        crysprCommonCrypto_methods.aes_ecb_cipher = crysprCommonCrypto_AES_EcbCipher;
++        crysprCommonCrypto_methods.aes_ctr_cipher = crysprCommonCrypto_AES_CtrCipher;
++        crysprCommonCrypto_methods.km_pbkdf2      = crysprCommonCrypto_KmPbkdf2;
++    }
++    return(&crysprCommonCrypto_methods);
++}
+diff --git a/haicrypt/cryspr-commoncrypto.h b/haicrypt/cryspr-commoncrypto.h
+new file mode 100644
+index 0000000..9cd3686
+--- /dev/null
++++ b/haicrypt/cryspr-commoncrypto.h
+@@ -0,0 +1,26 @@
++/*
++ * SRT - Secure, Reliable, Transport
++ * Copyright (c) 2026 Scramble Tools LLC
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++/* SRT's encryption by Apple's CommonCrypto */
++
++#ifndef CRYSPR_COMMONCRYPTO_H
++#define CRYSPR_COMMONCRYPTO_H
++
++#define CRYSPR_HAS_AESCTR 1
++#define CRYSPR_HAS_AESKWRAP 0
++#define CRYSPR_HAS_PBKDF2 1
++
++typedef struct {
++    unsigned char key[32];
++    size_t key_len;
++} CRYSPR_AESCTX;
++
++struct tag_CRYSPR_methods *crysprCommonCrypto(void);
++
++#endif /* CRYSPR_COMMONCRYPTO_H */
+diff --git a/haicrypt/cryspr-config.h b/haicrypt/cryspr-config.h
+index d1b9e81..84c97e1 100644
+--- a/haicrypt/cryspr-config.h
++++ b/haicrypt/cryspr-config.h
+@@ -21,6 +21,10 @@
+ #include "cryspr-mbedtls.h"
+ #define cryspr4SRT() crysprMbedtls()
+ #define CRYSPR_IMPL_DESC "MbedTLS"
++#elif defined(USE_COMMONCRYPTO)
++#include "cryspr-commoncrypto.h"
++#define cryspr4SRT() crysprCommonCrypto()
++#define CRYSPR_IMPL_DESC "CommonCrypto"
+ #elif defined(USE_BOTAN)
+ #include "cryspr-botan.h"
+ #define cryspr4SRT() crysprBotan()
+diff --git a/haicrypt/filelist-commoncrypto.maf b/haicrypt/filelist-commoncrypto.maf
+new file mode 100644
+index 0000000..38f0cb4
+--- /dev/null
++++ b/haicrypt/filelist-commoncrypto.maf
+@@ -0,0 +1,24 @@
++# HaiCrypt library contents
++
++PUBLIC HEADERS
++haicrypt.h
++hcrypt_ctx.h
++hcrypt_msg.h
++
++PRIVATE HEADERS
++hcrypt.h
++cryspr.h
++cryspr-commoncrypto.h
++haicrypt_log.h
++
++SOURCES
++cryspr.c
++cryspr-commoncrypto.c
++hcrypt.c
++hcrypt_ctx_rx.c
++hcrypt_ctx_tx.c
++hcrypt_rx.c
++hcrypt_sa.c
++hcrypt_tx.c
++hcrypt_xpt_srt.c
++haicrypt_log.cpp

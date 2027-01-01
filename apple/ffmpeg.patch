@@ -1,0 +1,505 @@
+diff --git a/libavcodec/hcadec.c b/libavcodec/hcadec.c
+index 2eac70b..8751079 100644
+--- a/libavcodec/hcadec.c
++++ b/libavcodec/hcadec.c
+@@ -72,93 +72,6 @@ typedef struct HCAContext {
+     AVFloatDSPContext *fdsp;
+ } HCAContext;
+ 
+-static void cipher_init56_create_table(uint8_t *r, uint8_t key)
+-{
+-    const int mul = ((key & 1) << 3) | 5;
+-    const int add = (key & 0xE) | 1;
+-
+-    key >>= 4;
+-    for (int i = 0; i < 16; i++) {
+-        key = (key * mul + add) & 0xF;
+-        r[i] = key;
+-    }
+-}
+-
+-static void cipher_init56(uint8_t *cipher, uint64_t keycode)
+-{
+-    uint8_t base[256], base_r[16], base_c[16], kc[8], seed[16];
+-
+-    /* 56bit keycode encryption (given as a uint64_t number, but upper 8b aren't used) */
+-    /* keycode = keycode - 1 */
+-    if (keycode != 0)
+-        keycode--;
+-
+-    /* init keycode table */
+-    for (int r = 0; r < (8-1); r++) {
+-        kc[r] = keycode & 0xFF;
+-        keycode = keycode >> 8;
+-    }
+-
+-    /* init seed table */
+-    seed[ 0] = kc[1];
+-    seed[ 1] = kc[1] ^ kc[6];
+-    seed[ 2] = kc[2] ^ kc[3];
+-    seed[ 3] = kc[2];
+-    seed[ 4] = kc[2] ^ kc[1];
+-    seed[ 5] = kc[3] ^ kc[4];
+-    seed[ 6] = kc[3];
+-    seed[ 7] = kc[3] ^ kc[2];
+-    seed[ 8] = kc[4] ^ kc[5];
+-    seed[ 9] = kc[4];
+-    seed[10] = kc[4] ^ kc[3];
+-    seed[11] = kc[5] ^ kc[6];
+-    seed[12] = kc[5];
+-    seed[13] = kc[5] ^ kc[4];
+-    seed[14] = kc[6] ^ kc[1];
+-    seed[15] = kc[6];
+-
+-    /* init base table */
+-    cipher_init56_create_table(base_r, kc[0]);
+-    for (int r = 0; r < 16; r++) {
+-        uint8_t nb;
+-        cipher_init56_create_table(base_c, seed[r]);
+-        nb = base_r[r] << 4;
+-        for (int c = 0; c < 16; c++)
+-            base[r*16 + c] = nb | base_c[c]; /* combine nibbles */
+-    }
+-
+-    /* final shuffle table */
+-    {
+-        unsigned x = 0;
+-        unsigned pos = 1;
+-
+-        for (int i = 0; i < 256; i++) {
+-            x = (x + 17) & 0xFF;
+-            if (base[x] != 0 && base[x] != 0xFF)
+-                cipher[pos++] = base[x];
+-        }
+-        cipher[0] = 0;
+-        cipher[0xFF] = 0xFF;
+-    }
+-}
+-
+-static void cipher_init(uint8_t *cipher, int type, uint64_t keycode, uint16_t subkey)
+-{
+-    switch (type) {
+-    case 56:
+-        if (keycode) {
+-            if (subkey)
+-                keycode = keycode * (((uint64_t)subkey<<16u)|((uint16_t)~subkey+2u));
+-            cipher_init56(cipher, keycode);
+-        }
+-        break;
+-    case 0:
+-        for (int i = 0; i < 256; i++)
+-            cipher[i] = i;
+-        break;
+-    }
+-}
+-
+ static void ath_init1(uint8_t *ath, int sample_rate)
+ {
+     unsigned int index;
+@@ -291,7 +204,10 @@ static int init_hca(AVCodecContext *avctx, const uint8_t *extradata,
+         c->subkey = bytestream2_get_be16u(gb);
+     }
+ 
+-    cipher_init(c->cipher, c->ciph_type, c->key, c->subkey);
++    if (c->ciph_type == 56) {
++        avpriv_report_missing_feature(avctx, "Encrypted HCA");
++        return AVERROR_PATCHWELCOME;
++    }
+ 
+     ret = ath_init(c->ath, c->ath_type, avctx->sample_rate);
+     if (ret < 0)
+diff --git a/libavcodec/tta.c b/libavcodec/tta.c
+index 85acf4e..9473c21 100644
+--- a/libavcodec/tta.c
++++ b/libavcodec/tta.c
+@@ -58,7 +58,6 @@ typedef struct TTAContext {
+ 
+     int32_t *decode_buffer;
+ 
+-    uint8_t crc_pass[8];
+     uint8_t *pass;
+     TTAChannel *ch_ctx;
+     TTADSPContext dsp;
+@@ -88,21 +87,6 @@ static int tta_check_crc(TTAContext *s, const uint8_t *buf, int buf_size)
+     return 0;
+ }
+ 
+-static uint64_t tta_check_crc64(uint8_t *pass)
+-{
+-    uint64_t crc = UINT64_MAX, poly = 0x42F0E1EBA9EA3693U;
+-    uint8_t *end = pass + strlen(pass);
+-    int i;
+-
+-    while (pass < end) {
+-        crc ^= (uint64_t)*pass++ << 56;
+-        for (i = 0; i < 8; i++)
+-            crc = (crc << 1) ^ (poly & (((int64_t) crc) >> 63));
+-    }
+-
+-    return crc ^ UINT64_MAX;
+-}
+-
+ static int allocate_buffers(AVCodecContext *avctx)
+ {
+     TTAContext *s = avctx->priv_data;
+@@ -149,11 +133,8 @@ static av_cold int tta_decode_init(AVCodecContext * avctx)
+             return AVERROR_INVALIDDATA;
+         }
+         if (s->format == FORMAT_ENCRYPTED) {
+-            if (!s->pass) {
+-                av_log(avctx, AV_LOG_ERROR, "Missing password for encrypted stream. Please use the -password option\n");
+-                return AVERROR(EINVAL);
+-            }
+-            AV_WL64(s->crc_pass, tta_check_crc64(s->pass));
++            avpriv_report_missing_feature(avctx, "Encrypted TTA");
++            return AVERROR_PATCHWELCOME;
+         }
+ 
+         s->channels = get_bits(&gb, 16);
+@@ -260,10 +241,6 @@ static int tta_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         TTAFilter *filter = &s->ch_ctx[i].filter;
+         s->ch_ctx[i].predictor = 0;
+         ff_tta_filter_init(filter, ff_tta_filter_configs[s->bps-1]);
+-        if (s->format == FORMAT_ENCRYPTED) {
+-            for (int j = 0; j < 8; j++)
+-                filter->qm[j] = sign_extend(s->crc_pass[j], 8);
+-        }
+         ff_tta_rice_init(&s->ch_ctx[i].rice, 10, 10);
+     }
+ 
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 6c3fa87..9dfdee9 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -138,8 +138,7 @@ OBJS-$(CONFIG_ARGO_ASF_MUXER)            += argo_asf.o
+ OBJS-$(CONFIG_ARGO_BRP_DEMUXER)          += argo_brp.o argo_asf.o
+ OBJS-$(CONFIG_ARGO_CVG_DEMUXER)          += argo_cvg.o
+ OBJS-$(CONFIG_ARGO_CVG_MUXER)            += argo_cvg.o
+-OBJS-$(CONFIG_ASF_DEMUXER)               += asfdec_f.o asf.o asfcrypt.o \
+-                                            asf_tags.o
++OBJS-$(CONFIG_ASF_DEMUXER)               += asfdec_f.o asf.o asf_tags.o
+ OBJS-$(CONFIG_ASF_MUXER)                 += asfenc.o asf.o asf_tags.o
+ OBJS-$(CONFIG_ASS_DEMUXER)               += assdec.o subtitles.o
+ OBJS-$(CONFIG_ASS_MUXER)                 += assenc.o
+diff --git a/libavformat/asfdec_f.c b/libavformat/asfdec_f.c
+index 4c9925b..cd61ae6 100644
+--- a/libavformat/asfdec_f.c
++++ b/libavformat/asfdec_f.c
+@@ -38,7 +38,6 @@
+ #include "internal.h"
+ #include "riff.h"
+ #include "asf.h"
+-#include "asfcrypt.h"
+ 
+ typedef struct ASFPayload {
+     uint8_t type;
+@@ -1302,9 +1301,6 @@ static int asf_parse_packet(AVFormatContext *s, AVIOContext *pb, AVPacket *pkt)
+                 av_shrink_packet(&asf_st->pkt, asf->packet_frag_offset + read);
+             }
+         }
+-        if (s->key && s->keylen == 20)
+-            ff_asfcrypt_dec(s->key, asf_st->pkt.data + asf->packet_frag_offset,
+-                            read);
+         asf_st->frag_offset += read;
+         /* test if whole packet is read */
+         if (asf_st->frag_offset == asf_st->pkt.size) {
+diff --git a/libavutil/Makefile b/libavutil/Makefile
+index 1f91fd5..1be09b4 100644
+--- a/libavutil/Makefile
++++ b/libavutil/Makefile
+@@ -112,24 +112,20 @@ BUILT_HEADERS = avconfig.h                                              \
+                 ffversion.h
+ 
+ OBJS = adler32.o                                                        \
+-       aes.o                                                            \
++       commoncrypto.o                                                   \
+        aes_ctr.o                                                        \
+        ambient_viewing_environment.o                                    \
+        audio_fifo.o                                                     \
+        avstring.o                                                       \
+        avsscanf.o                                                       \
+        base64.o                                                         \
+-       blowfish.o                                                       \
+        bprint.o                                                         \
+        buffer.o                                                         \
+-       cast5.o                                                          \
+-       camellia.o                                                       \
+        channel_layout.o                                                 \
+        container_fifo.o                                                 \
+        cpu.o                                                            \
+        crc.o                                                            \
+        csp.o                                                            \
+-       des.o                                                            \
+        detection_bbox.o                                                 \
+        dict.o                                                           \
+        display.o                                                        \
+@@ -176,7 +172,6 @@ OBJS = adler32.o                                                        \
+        rational.o                                                       \
+        refstruct.o                                                      \
+        reverse.o                                                        \
+-       rc4.o                                                            \
+        ripemd.o                                                         \
+        samplefmt.o                                                      \
+        side_data.o                                                      \
+@@ -192,11 +187,8 @@ OBJS = adler32.o                                                        \
+        timecode_internal.o                                              \
+        timestamp.o                                                      \
+        tree.o                                                           \
+-       twofish.o                                                        \
+        utils.o                                                          \
+        xga_font_data.o                                                  \
+-       xtea.o                                                           \
+-       tea.o                                                            \
+        tx.o                                                             \
+        tx_float.o                                                       \
+        tx_double.o                                                      \
+@@ -266,11 +258,8 @@ TESTPROGS = adler32                                                     \
+             audio_fifo                                                  \
+             avstring                                                    \
+             base64                                                      \
+-            blowfish                                                    \
+             bprint                                                      \
+             buffer                                                      \
+-            cast5                                                       \
+-            camellia                                                    \
+             channel_layout                                              \
+             color_utils                                                 \
+             cpu                                                         \
+@@ -311,7 +300,6 @@ TESTPROGS = adler32                                                     \
+             pixfmt_best                                                 \
+             random_seed                                                 \
+             rational                                                    \
+-            rc4                                                         \
+             ripemd                                                      \
+             sha                                                         \
+             sha512                                                      \
+@@ -325,13 +313,10 @@ TESTPROGS = adler32                                                     \
+             timecode                                                    \
+             timestamp                                                   \
+             tree                                                        \
+-            twofish                                                     \
+             utf8                                                        \
+             uuid                                                        \
+             video_enc_params                                            \
+             video_hint                                                  \
+-            xtea                                                        \
+-            tea                                                         \
+ 
+ TESTPROGS-$(CONFIG_CUDA)             += hwcontext_cuda
+ TESTPROGS-$(HAVE_THREADS)            += cpu_init
+diff --git a/libavutil/aarch64/Makefile b/libavutil/aarch64/Makefile
+index b286cfa..fffeca9 100644
+--- a/libavutil/aarch64/Makefile
++++ b/libavutil/aarch64/Makefile
+@@ -1,12 +1,10 @@
+-OBJS += aarch64/aes_init.o                                            \
+-        aarch64/cpu.o                                                 \
++OBJS += aarch64/cpu.o                                                 \
+         aarch64/float_dsp_init.o                                      \
+         aarch64/tx_float_init.o                                       \
+ 
+ ARMV8-OBJS += aarch64/crc.o
+ 
+-NEON-OBJS += aarch64/aes.o                                            \
+-             aarch64/base64.o                                         \
++NEON-OBJS += aarch64/base64.o                                         \
+              aarch64/float_dsp_neon.o                                 \
+              aarch64/tx_float_neon.o                                  \
+ 
+diff --git a/libavutil/aes_ctr.c b/libavutil/aes_ctr.c
+index f653e54..0d6af2c 100644
+--- a/libavutil/aes_ctr.c
++++ b/libavutil/aes_ctr.c
+@@ -112,18 +112,18 @@ void av_aes_ctr_crypt(struct AVAESCTR *a, uint8_t *dst, const uint8_t *src, int
+     }
+ 
+     while (count >= AES_BLOCK_SIZE) {
+-        av_aes_crypt(&a->aes, a->encrypted_counter, a->counter, 1, NULL, 0);
+-        av_aes_ctr_increment_be64(a->counter + 8);
+-#if HAVE_FAST_64BIT
+-        for (int len = 0; len < AES_BLOCK_SIZE; len += 8)
+-            AV_WN64(&dst[len], AV_RN64(&src[len]) ^ AV_RN64A(&a->encrypted_counter[len]));
+-#else
+-        for (int len = 0; len < AES_BLOCK_SIZE; len += 4)
+-            AV_WN32(&dst[len], AV_RN32(&src[len]) ^ AV_RN32A(&a->encrypted_counter[len]));
+-#endif
+-        dst += AES_BLOCK_SIZE;
+-        src += AES_BLOCK_SIZE;
+-        count -= AES_BLOCK_SIZE;
++        DECLARE_ALIGNED(8, uint8_t, stream)[64 * AES_BLOCK_SIZE];
++        int size = FFMIN(count, sizeof(stream)) & ~(AES_BLOCK_SIZE - 1);
++        for (int pos = 0; pos < size; pos += AES_BLOCK_SIZE) {
++            memcpy(stream + pos, a->counter, AES_BLOCK_SIZE);
++            av_aes_ctr_increment_be64(a->counter + 8);
++        }
++        av_aes_crypt(&a->aes, stream, stream, size / AES_BLOCK_SIZE, NULL, 0);
++        for (int len = 0; len < size; len += 8)
++            AV_WN64(&dst[len], AV_RN64(&src[len]) ^ AV_RN64A(&stream[len]));
++        dst += size;
++        src += size;
++        count -= size;
+     }
+ 
+     if (count > 0) {
+diff --git a/libavutil/aes_internal.h b/libavutil/aes_internal.h
+index 92b5a98..13d61d2 100644
+--- a/libavutil/aes_internal.h
++++ b/libavutil/aes_internal.h
+@@ -24,23 +24,10 @@
+ #include "mem_internal.h"
+ #include <stdint.h>
+ 
+-typedef union {
+-    uint64_t u64[2];
+-    uint32_t u32[4];
+-    uint8_t u8x4[4][4];
+-    uint8_t u8[16];
+-} av_aes_block;
+-
+ typedef struct AVAES {
+-    // Note: round_key[16] is accessed in the init code, but this only
+-    // overwrites state, which does not matter (see also commit ba554c0).
+-    DECLARE_ALIGNED(16, av_aes_block, round_key)[15];
+-    DECLARE_ALIGNED(16, av_aes_block, state)[2];
+-    int rounds;
+-    void (*crypt)(struct AVAES *a, uint8_t *dst, const uint8_t *src, int count, uint8_t *iv, int rounds);
++    uint8_t key[32];
++    int key_size;
++    int decrypt;
+ } AVAES;
+ 
+-void ff_init_aes_x86(AVAES *a, int decrypt);
+-void ff_init_aes_aarch64(AVAES *a, int decrypt);
+-
+ #endif /* AVUTIL_AES_INTERNAL_H */
+diff --git a/libavutil/commoncrypto.c b/libavutil/commoncrypto.c
+new file mode 100644
+index 0000000..e256ce5
+--- /dev/null
++++ b/libavutil/commoncrypto.c
+@@ -0,0 +1,115 @@
++/*
++ * AES and DES by Apple's CommonCrypto, in place of aes.c and des.c
++ *
++ * Copyright (c) 2026 Scramble Tools LLC
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <string.h>
++
++#include <CommonCrypto/CommonCryptor.h>
++
++#include "aes.h"
++#include "aes_internal.h"
++#include "avassert.h"
++#include "des.h"
++#include "error.h"
++#include "mem.h"
++
++/* The callers free a context with av_free() alone, so it holds the key and no CCCryptorRef. */
++static void crypt_blocks(CCAlgorithm algorithm, const uint8_t *key, size_t key_size, size_t block,
++                         uint8_t *dst, const uint8_t *src, int count, uint8_t *iv, int decrypt)
++{
++    uint8_t next[16];
++    size_t size = count * block, done;
++    CCCryptorStatus status;
++
++    if (count <= 0)
++        return;
++    if (iv && decrypt)
++        memcpy(next, src + size - block, block);
++    status = CCCrypt(decrypt ? kCCDecrypt : kCCEncrypt, algorithm, iv ? 0 : kCCOptionECBMode,
++                     key, key_size, iv, src, size, dst, size, &done);
++    av_assert0(status == kCCSuccess && done == size);
++    if (iv)
++        memcpy(iv, decrypt ? next : dst + size - block, block);
++}
++
++const int av_aes_size = sizeof(AVAES);
++
++struct AVAES *av_aes_alloc(void)
++{
++    return av_mallocz(sizeof(struct AVAES));
++}
++
++int av_aes_init(AVAES *a, const uint8_t *key, int key_bits, int decrypt)
++{
++    if (key_bits != 128 && key_bits != 192 && key_bits != 256)
++        return AVERROR(EINVAL);
++    a->key_size = key_bits / 8;
++    a->decrypt  = decrypt;
++    memcpy(a->key, key, a->key_size);
++    return 0;
++}
++
++void av_aes_crypt(AVAES *a, uint8_t *dst, const uint8_t *src, int count, uint8_t *iv, int decrypt)
++{
++    crypt_blocks(kCCAlgorithmAES, a->key, a->key_size, kCCBlockSizeAES128,
++                 dst, src, count, iv, a->decrypt);
++}
++
++AVDES *av_des_alloc(void)
++{
++    return av_mallocz(sizeof(struct AVDES));
++}
++
++int av_des_init(AVDES *d, const uint8_t *key, int key_bits, av_unused int decrypt)
++{
++    if (key_bits != 64 && key_bits != 192)
++        return AVERROR(EINVAL);
++    d->triple_des = key_bits > 64;
++    memcpy(d->round_keys, key, key_bits / 8);
++    return 0;
++}
++
++void av_des_crypt(AVDES *d, uint8_t *dst, const uint8_t *src, int count, uint8_t *iv, int decrypt)
++{
++    static const uint8_t zeros[kCCBlockSizeDES];
++    CCAlgorithm algorithm = d->triple_des ? kCCAlgorithm3DES : kCCAlgorithmDES;
++    size_t key_size       = d->triple_des ? kCCKeySize3DES : kCCKeySizeDES;
++
++    if (src) {
++        crypt_blocks(algorithm, (const uint8_t *)d->round_keys, key_size, kCCBlockSizeDES,
++                     dst, src, count, iv, decrypt);
++        return;
++    }
++    for (; count > 0; count--, dst += kCCBlockSizeDES)
++        crypt_blocks(algorithm, (const uint8_t *)d->round_keys, key_size, kCCBlockSizeDES,
++                     dst, zeros, 1, iv, decrypt);
++}
++
++void av_des_mac(AVDES *d, uint8_t *dst, const uint8_t *src, int count)
++{
++    uint8_t iv[kCCBlockSizeDES] = { 0 };
++
++    for (; count > 0; count--) {
++        av_des_crypt(d, dst, src, 1, iv, 0);
++        if (src)
++            src += kCCBlockSizeDES;
++    }
++}
+diff --git a/libavutil/x86/Makefile b/libavutil/x86/Makefile
+index a305503..cc32cae 100644
+--- a/libavutil/x86/Makefile
++++ b/libavutil/x86/Makefile
+@@ -12,5 +12,4 @@ X86ASM-OBJS += x86/cpuid.o                                              \
+                x86/lls.o x86/lls_init.o                                 \
+                x86/tx_float.o x86/tx_float_init.o                       \
+ 
+-X86ASM-OBJS-$(HAVE_AESNI_EXTERNAL) += x86/aes.o x86/aes_init.o
+ X86ASM-OBJS-$(CONFIG_PIXELUTILS) += x86/pixelutils.o

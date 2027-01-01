@@ -102,6 +102,21 @@ before anything else here;
 [scramble-ui's guide](https://github.com/scrambletools/scramble-ui/blob/main/docs/ANDROID.md)
 says how.
 
+For an App Store build on a Mac, and for an iPhone or iPad,
+`apple/ffmpeg.sh macos <folder> dav1d opus srt` (or `macos-x86_64`,
+`iphoneos`, `iphonesimulator`) builds an LGPL FFmpeg whose encryption is all
+Apple's, so the app needs no French encryption declaration for it. `dav1d`,
+`opus` and `srt` are each up to the app; SRT is for a Mac only. Options for
+FFmpeg's own configure come after `--`, such as `-- --enable-gpl
+--enable-libx264` for a download outside the App Store, and libraries they
+name come from Homebrew. It is shared on a Mac and static on a phone, for the
+system in `MACOSX_DEPLOYMENT_TARGET` or `IPHONEOS_DEPLOYMENT_TARGET`. It
+needs cmake, meson, ninja and pkgconf, and nasm for an Intel Mac. Ship what
+it puts in `licenses`, which has the patches too, and run
+`apple/check-encryption.sh <app>` on the finished app: it fails when a
+cipher of the app's own is left. That FFmpeg speaks TLS 1.2 at most. Audible's `.aa` files and password-protected
+TTA and HCA sound don't play on it, because their ciphers aren't Apple's.
+
 ASS subtitles are drawn by libass when the system has it; the crate
 loads it as it runs, so building needs nothing more. OpenH264 is loaded
 the same way, from a path the app gives: Cisco's own build, which the
@@ -131,4 +146,5 @@ that opens the default microphone runs only when asked for, with
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option. FFmpeg keeps its own license,
 LGPL or GPL as it was built; an app that bundles FFmpeg follows its
-terms.
+terms. `apple/ffmpeg.patch` is under the LGPL, version 2.1 or later, as FFmpeg
+is, and `apple/srt.patch` under the MPL 2.0, as SRT is.
