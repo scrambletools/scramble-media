@@ -249,7 +249,10 @@ impl Microphone {
                 };
                 match open_stream(device.as_deref(), period) {
                     Ok((stream, shared, name)) => {
-                        let _ = sender.send(Ok((shared.clone(), name)));
+                        // Nobody waits any longer for a device this slow, so it closes again.
+                        if sender.send(Ok((shared.clone(), name))).is_err() {
+                            return;
+                        }
                         while !shared.stop.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(50));
                         }
