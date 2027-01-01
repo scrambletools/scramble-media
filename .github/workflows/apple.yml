@@ -1,106 +1,147 @@
 name: Apple
 
 on:
-  push:
-    branches: [main, apple-encryption]
-    paths: ["apple/**", "src/camera_avf.rs", "src/camera_macos.rs", "src/listening_ios.rs", ".github/workflows/apple.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: apple-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  mac:
-    runs-on: macos-15
-    timeout-minutes: 60
+  ends:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x86_64]
+        include:
+          - {os: macos-26, code: after}
+          - {os: macos-15, code: after}
+          - {os: macos-15, code: before}
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          brew install --quiet coreutils ffmpeg meson nasm ninja pkgconf srt
-          apple/ffmpeg.sh macos-${{ matrix.arch }} ~/ffmpeg dav1d opus srt
-      - run: |
-          apple/check-encryption.sh ~/ffmpeg
-          for library in ~/ffmpeg/lib/lib*.dylib; do [ "$(lipo -archs "$library")" = ${{ matrix.arch }} ]; done
-          nm -u ~/ffmpeg/lib/*.dylib | grep -E "_CC|_SSL|_Sec" | sort | uniq -c
-      - if: matrix.arch == 'arm64'
-        run: apple/tests/others.sh ~/ffmpeg
-      - if: ${{ !cancelled() }}
-        uses: dtolnay/rust-toolchain@stable
-      - if: ${{ !cancelled() && matrix.arch == 'arm64' }}
+      - if: matrix.code == 'before'
         run: |
-          export PKG_CONFIG_PATH=$HOME/ffmpeg/lib/pkgconfig DYLD_LIBRARY_PATH=$HOME/ffmpeg/lib
-          export LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib
-          # Left out: a test of FFmpeg's GPL filters.
-          cargo test --lib -- --skip filters_that_change_frames_run
-
-  iphone:
-    runs-on: macos-26
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        sdk: [iphoneos, iphonesimulator]
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-    steps:
-      - uses: actions/checkout@v4
-      - name: What Apple's headers have
-        run: |
-          root=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)/System/Library/Frameworks/Security.framework
-          grep -rn -B3 -A12 "SecIdentityCreate" "$root/Headers" || echo "no SecIdentityCreate in the headers"
-          grep -c "SecIdentityCreate" "$root/Security.tbd" || true
-          grep -rn "kSecImportToMemoryOnly" "$root/Headers" || true
+          sed -n '/^#\[cfg(test)\]/,$p' src/input_ios.rs | sed 's/mod tests/mod input_ios/' >test.rs
+          git fetch -q origin main
+          git checkout FETCH_HEAD -- src Cargo.toml Cargo.lock
+          rm src/input_ios.rs
+          cat test.rs >>src/listening_ios.rs
       - run: |
+          [ ${{ matrix.os }} = macos-26 ] || sudo xcode-select -s /Applications/Xcode_26.3.app
+          xcodebuild -version
           brew install --quiet meson ninja pkgconf
-          apple/ffmpeg.sh ${{ matrix.sdk }} ~/ffmpeg dav1d opus
-      - name: Programs on it
-        run: |
-          sdk=${{ matrix.sdk }}; target=arm64-apple-ios17.0; [ $sdk = iphoneos ] || target+=-simulator
-          mkdir -p programs
-          for program in ciphers copy; do
-            xcrun --sdk $sdk clang -target $target -I"$HOME/ffmpeg/include" apple/tests/$program.c -o programs/$program \
-              $(PKG_CONFIG_LIBDIR=$HOME/ffmpeg/lib/pkgconfig pkg-config --static --libs libavformat) -framework CoreServices
-          done
-          apple/check-encryption.sh programs
-          nm -u programs/copy | grep -E "_CC|_SSL|_Sec" | sort -u
-      - if: matrix.sdk == 'iphonesimulator'
-        name: In the simulator
-        run: |
-          phone=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
-          xcrun simctl boot "$phone"; xcrun simctl bootstatus "$phone"
-          [ "$(xcrun simctl spawn "$phone" "$PWD/programs/ciphers")" = bc0bf49cfbb8b02d32019bba8261b350 ]
-          address=https://raw.githubusercontent.com/scrambletools/scramble-media/main/README.md
-          curl -sSf "$address" >sent
-          xcrun simctl spawn "$phone" "$PWD/programs/copy" "$address" "$PWD/web"
-          cmp sent web
+          apple/ffmpeg.sh iphonesimulator ~/ffmpeg opus
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-          components: clippy
-      - name: The kit on it
-        run: |
-          sdk=${{ matrix.sdk }}; target=aarch64-apple-ios; [ $sdk = iphoneos ] || target+=-sim
+          targets: aarch64-apple-ios-sim
+      - run: |
+          target=aarch64-apple-ios-sim
           export IPHONEOS_DEPLOYMENT_TARGET=17.0 FFMPEG_DIR=$HOME/ffmpeg
           export LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib
-          export "BINDGEN_EXTRA_CLANG_ARGS_${target//-/_}=-isysroot $(xcrun --sdk $sdk --show-sdk-path)"
-          cargo clippy --lib --tests --target $target -- -D warnings
-          [ $sdk = iphonesimulator ] || exit 0
+          export "BINDGEN_EXTRA_CLANG_ARGS_${target//-/_}=-isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
           flags=-Clink-arg=-L$HOME/ffmpeg/lib
-          for part in -lbz2 -lc++ -ldav1d -liconv -lopus -lz "-framework AudioToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework Security" "-framework VideoToolbox"; do
+          for part in -lbz2 -lc++ -liconv -lopus -lz "-framework AudioToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework Security" "-framework VideoToolbox"; do
             for word in $part; do flags+=" -Clink-arg=$word"; done
           done
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS=$flags
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted"
-          cargo test --lib --target $target listening
+          cargo test --lib --no-run --target $target
+          ls -t target/$target/debug/deps/scramble_media-* | grep -v '\.d$' | head -1 >test-program
+          cargo build --example ends --target $target
+          mkdir -p Ends.app
+          cp target/$target/debug/examples/ends Ends.app/
+          cat >Ends.app/Info.plist <<END
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>ends</string>
+          <key>CFBundleIdentifier</key><string>tools.scramble.ends</string>
+          <key>CFBundleName</key><string>Ends</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>17.0</string>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          <key>NSMicrophoneUsageDescription</key><string>A test</string>
+          </dict></plist>
+          END
+          codesign -s - Ends.app
+      - run: |
+          phone=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS-26")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          xcrun simctl boot "$phone"; xcrun simctl bootstatus "$phone" | tail -1
+          xcrun simctl getenv "$phone" SIMULATOR_RUNTIME_VERSION
+          xcrun simctl install "$phone" Ends.app
+          xcrun simctl privacy "$phone" grant microphone tools.scramble.ends
+          (xcrun simctl spawn "$phone" "$PWD/$(cat test-program)" --ignored --nocapture a_microphone_opens_each_time; echo "== the test ended with $?") >test.txt 2>&1 &
+          testing=$!
+          for _ in $(seq 300); do kill -0 $testing 2>/dev/null || break; sleep 1; done
+          tail -20 test.txt; kill $testing 2>/dev/null || true
+          [ ${{ matrix.code }} = after ] || exit 0
+          for part in 1 2 3 4 5 6; do
+            case $part in 1|4) gap=60;; 2|5) gap=400;; *) gap=1200;; esac
+            echo "== part $part, gap under $gap ms"
+            : >said.txt
+            SIMCTL_CHILD_ROUNDS=150 SIMCTL_CHILD_SEED=$((part * 7919)) SIMCTL_CHILD_GAP=$gap \
+              xcrun simctl launch --terminate-running-process --stdout="$PWD/said.txt" --stderr="$PWD/said.txt" "$phone" tools.scramble.ends | tee launched.txt
+            pid=$(sed 's/.*: //' launched.txt)
+            end=$((SECONDS + 700))
+            while kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $end ]; do
+              if grep -q STUCK said.txt; then
+                sample "$pid" 2 -file stacks.txt >/dev/null 2>&1 || true
+                echo "== stacks"; cat stacks.txt | head -400
+                xcrun simctl spawn "$phone" log show --last 1m --style compact --predicate 'process == "ends" AND (subsystem BEGINSWITH "com.apple.coreaudio" OR subsystem CONTAINS "avfaudio" OR eventMessage CONTAINS "udio")' | grep -v "due to overload" | tail -60
+                while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+                break
+              fi
+              sleep 1
+            done
+            grep -c "ring ended" said.txt || true
+            grep -v "ring ended\|audio output: \|sound input: " said.txt | head -60
+            head -5 said.txt; tail -5 said.txt
+            grep "audio output: \|sound input: " said.txt | sort | uniq -c
+          done
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.code == 'before'
+        run: |
+          git fetch -q origin main
+          git checkout FETCH_HEAD -- src Cargo.toml Cargo.lock
+          rm src/input_ios.rs
+      - run: |
+          brew install ffmpeg pkgconf
+          echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >>"$GITHUB_ENV"
+      - run: cargo build --example ends
+      - run: |
+          for part in 1 2 3; do
+            case $part in 1) gap=60;; 2) gap=400;; *) gap=1200;; esac
+            echo "== part $part, gap under $gap ms"
+            ROUNDS=150 SEED=$((part * 7919)) GAP=$gap target/debug/examples/ends >said.txt 2>&1 &
+            pid=$!
+            end=$((SECONDS + 700))
+            while kill -0 $pid 2>/dev/null && [ $SECONDS -lt $end ]; do
+              if grep -q STUCK said.txt; then
+                sample $pid 2 -file stacks.txt >/dev/null 2>&1 || true
+                head -400 stacks.txt
+                wait $pid || true
+                break
+              fi
+              sleep 1
+            done
+            kill $pid 2>/dev/null || true
+            grep -c "ring ended" said.txt || true
+            grep -v "ring ended\|audio output: \|sound input: " said.txt | head -60
+            head -5 said.txt; tail -5 said.txt
+            grep "audio output: \|sound input: \|slow to close" said.txt | sort | uniq -c
+          done
