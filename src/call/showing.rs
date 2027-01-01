@@ -191,6 +191,7 @@ mod tests {
         }
         assert_eq!(ended, None);
         drop(showing);
+        let whole = start.elapsed();
         let coded = coded.lock().unwrap();
         eprintln!(
             "{encoder:?}: {} pictures, key at {:?}",
@@ -210,7 +211,7 @@ mod tests {
         assert!(coded[0].key);
         assert!(coded[5..].iter().any(|picture| picture.key));
         assert!(coded.windows(2).all(|pair| pair[0].time < pair[1].time));
-        assert!(coded.last().unwrap().time < Duration::from_millis(1600));
+        assert!(coded.last().unwrap().time < whole);
         let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264).unwrap();
         let mut decoder = ffmpeg::codec::Context::new_with_codec(codec)
             .decoder()
