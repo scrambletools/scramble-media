@@ -444,6 +444,8 @@ fn is_free(id: &CStr) -> bool {
         };
         // SAFETY: the system copies the events, and the manager stays as long as the process.
         let status = unsafe { ACameraManager_registerAvailabilityCallback(manager.0, &events) };
+        // Android 11 and older tell nothing before the manager is asked for something.
+        manager.cameras();
         std::mem::forget(manager);
         status == 0
     });
