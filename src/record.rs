@@ -248,29 +248,36 @@ impl Microphone {
         let input = std::thread::Builder::new()
             .name("plaa-microphone".into())
             .spawn(move || {
+                let turn = crate::audio::turn();
                 #[cfg(target_os = "ios")]
-                let _listening = match crate::listening_ios::Listening::start(call) {
+                let listening = match crate::listening_ios::Listening::start(call) {
                     Ok(listening) => listening,
                     Err(error) => {
                         let _ = sender.send(Err(error));
                         return;
                     }
                 };
-                match open_stream(device.as_deref(), period) {
+                let opened = open_stream(device.as_deref(), period);
+                drop(turn);
+                let stream = match opened {
                     Ok((stream, shared, name)) => {
                         // Nobody waits any longer for a device this slow, so it closes again.
-                        if sender.send(Ok((shared.clone(), name))).is_err() {
-                            return;
+                        if sender.send(Ok((shared.clone(), name))).is_ok() {
+                            while !shared.stop.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                         }
-                        while !shared.stop.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        drop(stream);
+                        Some(stream)
                     }
                     Err(error) => {
                         let _ = sender.send(Err(error));
+                        None
                     }
-                }
+                };
+                let _turn = crate::audio::turn();
+                drop(stream);
+                #[cfg(target_os = "ios")]
+                drop(listening);
             })
             .map_err(|error| error.to_string())?;
         let (shared, name) = receiver

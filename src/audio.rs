@@ -503,6 +503,24 @@ impl Drop for Keeper {
     }
 }
 
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Held while a device opens or closes on an iPhone, where two at once can
+/// lock each other up, and the system then ends the app.
+pub(crate) fn turn() -> Option<MutexGuard<'static, ()>> {
+    cfg!(target_os = "ios").then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// A device's stream, which closes in turn.
+struct InTurn(Option<cpal::Stream>);
+
+impl Drop for InTurn {
+    fn drop(&mut self) {
+        let _turn = turn();
+        drop(self.0.take());
+    }
+}
+
 /// Where an open on a thread of its own stands.
 const WAITING: u8 = 0;
 const ANSWERED: u8 = 1;
@@ -616,7 +634,9 @@ impl Output {
     ) -> Result<Self, OutputError> {
         let device = device.map(str::to_owned);
         let (shared, keeper) = open_kept(OPEN_WAIT, &UNANSWERED, move || {
+            let _turn = turn();
             Self::open_device(clock, volume, muted, device.as_deref(), period)
+                .map(|(stream, shared)| (InTurn(Some(stream)), shared))
         })?;
         Ok(Self {
             _sink: Sink::Device { _keeper: keeper },

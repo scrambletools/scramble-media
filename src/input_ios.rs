@@ -376,4 +376,43 @@ mod tests {
             assert!(heard, "round {round}: no sound");
         }
     }
+
+    /// A call opens its sound and its microphone at once. Two at once locked each
+    /// other up at times as a process opened its first, and iOS ended it.
+    #[test]
+    fn sound_opens_and_closes_all_at_once() {
+        fn opens<T>(open: impl Fn() -> Option<T>) -> T {
+            let began = Instant::now();
+            loop {
+                if let Some(opened) = open() {
+                    return opened;
+                }
+                assert!(began.elapsed() < Duration::from_secs(60), "no sound");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        for _ in 1..=20 {
+            let ringer = Ringer::start(None, 0.1, Tone::Chime);
+            let microphones = [true, false].map(|call| {
+                std::thread::spawn(move || {
+                    drop(opens(|| {
+                        if call {
+                            Microphone::open_for_call(None, Duration::from_millis(10)).ok()
+                        } else {
+                            Microphone::open(None).ok()
+                        }
+                    }));
+                })
+            });
+            let output = opens(|| {
+                let clock = std::sync::Arc::new(crate::clock::Clock::new());
+                crate::audio::Output::open(clock, 0.1, false, None).ok()
+            });
+            drop(ringer);
+            for microphone in microphones {
+                microphone.join().unwrap();
+            }
+            drop(output);
+        }
+    }
 }
