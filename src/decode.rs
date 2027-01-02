@@ -669,7 +669,7 @@ impl Phone {
 #[cfg(target_os = "android")]
 const PHONE_WAIT: Duration = Duration::from_millis(4);
 #[cfg(target_os = "android")]
-const PHONE_ASKS: u32 = 25;
+const PHONE_ASKS: u32 = 500;
 
 /// The filter chain of the part playing, for picture or sound: looked up
 /// in the edit by its number once, as the part starts.
