@@ -354,6 +354,13 @@ mod tests {
     /// With cpal's input, CoreAudio locked up within some twenty of these.
     #[test]
     fn a_microphone_opens_each_time_a_ring_ends() {
+        // A simulator just started has no sound for a while.
+        let began = Instant::now();
+        while let Err(error) = Microphone::open(None) {
+            assert!(began.elapsed() < Duration::from_secs(120), "{error}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        eprintln!("sound after {:?}", began.elapsed());
         for round in 1..=120 {
             let ringer = Ringer::start(None, 0.3, Tone::Chime);
             std::thread::sleep(Duration::from_millis(250));

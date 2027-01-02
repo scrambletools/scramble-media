@@ -103,4 +103,4 @@ jobs:
           done
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS=$flags
           export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted"
-          cargo test --lib --target $target -- --test-threads=1 input_ios listening
+          cargo test --lib --target $target -- --nocapture --test-threads=1 input_ios listening
